@@ -33,6 +33,8 @@ public class SettingsActivity extends Activity {
     private Switch hbSwitch;
     private Switch consSwitch;
     private Switch voiceSwitch;
+    private Switch camResidentSwitch;
+    private Switch camFrontSwitch;
     private TextView tip;
     private long agentId;
     private File dir;
@@ -56,6 +58,8 @@ public class SettingsActivity extends Activity {
         hbSwitch = findViewById(R.id.hb_switch);
         consSwitch = findViewById(R.id.cons_switch);
         voiceSwitch = findViewById(R.id.voice_switch);
+        camResidentSwitch = findViewById(R.id.cam_resident_switch);
+        camFrontSwitch = findViewById(R.id.cam_front_switch);
         tip = findViewById(R.id.tip);
 
         Agent me = agentDb.get(agentId);
@@ -71,6 +75,10 @@ public class SettingsActivity extends Activity {
             consSwitch.setChecked(cons == null || cons.optBoolean("enabled", true));
             JSONObject voice = o.optJSONObject("voice");
             voiceSwitch.setChecked(voice != null && voice.optBoolean("enabled", false));
+            JSONObject cam = o.optJSONObject("camera");
+            camResidentSwitch.setChecked(cam == null || cam.optBoolean("resident", true));
+            camFrontSwitch.setChecked(cam == null
+                    || "front".equals(cam.optString("facing", "front")));
         } catch (Exception ignored) {
         }
 
@@ -85,6 +93,14 @@ public class SettingsActivity extends Activity {
         voiceSwitch.setOnCheckedChangeListener((btn, checked) -> {
             writeVoiceFlag(checked);
             tip.setText(checked ? "语音朗读：已开（回主界面生效）" : "语音朗读：已关");
+        });
+        camResidentSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            writeCameraFlag();
+            tip.setText(checked ? "摄像头：常驻取帧" : "摄像头：只看一眼");
+        });
+        camFrontSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            writeCameraFlag();
+            tip.setText(checked ? "摄像头：前置" : "摄像头：后置");
         });
 
         Button save = findViewById(R.id.save);
@@ -145,6 +161,30 @@ public class SettingsActivity extends Activity {
                     o.put("voice", voice);
                 }
                 voice.put("enabled", on);
+                write(f, o.toString(2));
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** 摄像头设置即时落盘：camera.resident / camera.facing。 */
+    private void writeCameraFlag() {
+        boolean resident = camResidentSwitch.isChecked();
+        String facing = camFrontSwitch.isChecked() ? "front" : "back";
+        for (Agent a : agentDb.all()) {
+            File f = new File(getFilesDir(), "agents/a" + a.id + "/config.json");
+            if (!f.exists()) {
+                continue;
+            }
+            try {
+                JSONObject o = new JSONObject(read(f));
+                JSONObject cam = o.optJSONObject("camera");
+                if (cam == null) {
+                    cam = new JSONObject();
+                    o.put("camera", cam);
+                }
+                cam.put("resident", resident);
+                cam.put("facing", facing);
                 write(f, o.toString(2));
             } catch (Exception ignored) {
             }

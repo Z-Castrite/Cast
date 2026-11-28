@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.hardware.camera2.CameraCharacteristics;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -76,6 +77,14 @@ public class MainActivity extends Activity {
     private TextToSpeech tts;
     private boolean ttsReady = false;
     private SpeechRecognizer recognizer;
+
+    /** 眼睛：常驻会话和一次性拍照都走它。 */
+    private volatile CameraCapture camera;
+    /** 耳朵：本地录音 + DSP 观测。 */
+    private AudioCapture audio;
+    private boolean cameraResident = true;      // 设置：常驻 or 只看一眼
+    private int cameraFacing = CameraCharacteristics.LENS_FACING_FRONT;
+    private boolean cameraWasOn = false;        // 切后台前是否开着，回前台重开
     private boolean callMode = false;
 
     @Override
@@ -111,17 +120,20 @@ public class MainActivity extends Activity {
         db = new ChatDb(this);
         loadHistory(currentAgentId);
         readVoiceEnabled();
+        readCameraPrefs();
         startEngine(currentAgentId);
 
         initTts();
 
         send.setOnClickListener(v -> send());
         findViewById(R.id.peek).setOnClickListener(v -> peek());
+        findViewById(R.id.mic).setOnClickListener(v -> startListen());
         findViewById(R.id.pick).setOnClickListener(v -> pickImage());
         findViewById(R.id.settings).setOnClickListener(v -> openSettings());
         findViewById(R.id.recall).setOnClickListener(v -> openRecall());
         callBtn.setOnClickListener(v -> toggleCall());
         findViewById(R.id.diary).setOnClickListener(v -> openDiary());
+        findViewById(R.id.camera).setOnClickListener(v -> toggleCamera());
 
         startKeepAlive();
 
@@ -177,6 +189,75 @@ public class MainActivity extends Activity {
                     }
                 } catch (Throwable ignored) {
                 }
+            }
+        }).start();
+    }
+
+    // ------------------------------------------------------------ 耳朵
+
+    /** 麦克风按钮：录 4 秒，本地 DSP 出观测卡，交给主意识。 */
+    private void startListen() {
+        if (audio == null) {
+            audio = new AudioCapture(this);
+        }
+        if (!audio.hasPermission()) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        addMessage(new Message(false, "（我在听…）",
+                System.currentTimeMillis(), null), false);
+        final AudioCapture a = audio;
+        new Thread(() -> {
+            final String obs = a.recordAndDescribe(4);
+            ui.post(() -> {
+                if (obs == null) {
+                    addMessage(new Message(false, "（没听到声音）",
+                            System.currentTimeMillis(), null), false);
+                    return;
+                }
+                addMessage(new Message(true, obs, System.currentTimeMillis(), null), false);
+                sendObservation(obs);
+            });
+        }).start();
+    }
+
+    /** 把「听到的形状」作为一条输入交给主意识（speaker=听觉），走正常回复流程。 */
+    private void sendObservation(String obs) {
+        final PyObject eng = engine;
+        if (eng == null) {
+            addMessage(new Message(false, "（引擎还没就绪，等它加载完再听）",
+                    System.currentTimeMillis(), null), false);
+            return;
+        }
+        busy = true;
+        new Thread(() -> {
+            try {
+                PyObject r = eng.callAttr("turn", obs, (Object) null, "听觉");
+                String reply = r.callAttr("get", "reply").toString();
+                String err = r.callAttr("get", "error").toString();
+                String emo = r.callAttr("get", "emotions_text").toString();
+                ui.post(() -> {
+                    busy = false;
+                    boolean failed = err != null && !err.isEmpty() && !err.equals("None");
+                    if (failed) {
+                        addMessage(new Message(false, "（" + err + "）",
+                                System.currentTimeMillis(), null), false);
+                        return;
+                    }
+                    String e = (emo == null || emo.equals("None") || emo.isEmpty())
+                            ? null : emo;
+                    addMessage(new Message(false, reply, System.currentTimeMillis(), e), true);
+                    if (voiceEnabled && ttsReady) {
+                        tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "speak");
+                    }
+                });
+            } catch (Throwable e) {
+                final String msg = describe(e);
+                ui.post(() -> {
+                    busy = false;
+                    addMessage(new Message(false, "（听的时候断了：" + msg + "）",
+                            System.currentTimeMillis(), null), false);
+                });
             }
         }).start();
     }
@@ -374,6 +455,16 @@ public class MainActivity extends Activity {
         super.onResume();
         foreground = true;
         readVoiceEnabled();
+        readCameraPrefs();
+        // 从后台回来：如果刚才开着，按设置重开（只看一眼模式不重开）
+        if (cameraWasOn) {
+            cameraWasOn = false;
+            CameraCapture cam = camera;
+            if (cam != null && cameraResident) {
+                boolean ok = cam.openResident();
+                setCameraUi(ok);
+            }
+        }
         // 从设置页改名回来，顶栏要跟上
         if (agentDb != null && nameView != null) {
             Agent a = agentDb.get(currentAgentId);
@@ -389,6 +480,14 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         foreground = false;
+        // 切后台时相机必须关：Android 9+ 后台用相机会被系统拒绝/黑帧，
+        // 留着反而多一个耗电的坑。回前台再按开关重开。
+        CameraCapture cam = camera;
+        if (cam != null && cam.isResident()) {
+            cameraWasOn = true;
+            cam.close();
+            setCameraUi(false);
+        }
     }
 
     @Override
@@ -464,8 +563,11 @@ public class MainActivity extends Activity {
                         .callAttr("Engine", dir.getAbsolutePath());
                 PyObject st = eng.callAttr("start");
                 // 把拍照器交给它——主意识自己想看的时候调 look
+                final CameraCapture cam = new CameraCapture(MainActivity.this);
+                cam.setFacing(cameraFacing);
+                camera = cam;
                 try {
-                    eng.callAttr("set_camera", new CameraCapture(MainActivity.this));
+                    eng.callAttr("set_camera", cam);
                 } catch (Throwable ignored) {
                 }
                 // 它自己的名字：日记落款要用，不然落款就是字面的「我的名字」
@@ -881,6 +983,81 @@ public class MainActivity extends Activity {
         try {
             recognizer.startListening(i);
         } catch (Exception ignored) {
+        }
+    }
+
+    // ------------------------------------------------------------ 眼睛
+
+    /** 顶栏相机按钮：常驻模式是开关；只看一眼模式是拍一张就结束。 */
+    private void toggleCamera() {
+        final CameraCapture cam = camera;
+        if (cam == null) {
+            addMessage(new Message(false, "（相机还没接上，等引擎就绪再点）",
+                    System.currentTimeMillis(), null), false);
+            return;
+        }
+        if (!cam.hasPermission()) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAM);
+            return;
+        }
+        if (cam.isResident()) {
+            cam.close();
+            setCameraUi(false);
+            addMessage(new Message(false, "（摄像头关了）",
+                    System.currentTimeMillis(), null), false);
+            return;
+        }
+        readCameraPrefs();
+        if (!cameraResident) {
+            // 只看一眼：拍一张就结束，不留常驻会话
+            addMessage(new Message(false, "（看一眼…）",
+                    System.currentTimeMillis(), null), false);
+            new Thread(() -> {
+                byte[] f = cam.takePhoto();
+                ui.post(() -> addMessage(new Message(false,
+                        f == null ? "（拍不到）" : "（看了一眼）",
+                        System.currentTimeMillis(), null), false));
+            }).start();
+            return;
+        }
+        boolean ok = cam.openResident();
+        setCameraUi(ok);
+        addMessage(new Message(false, ok ? "（摄像头开着，我在看）" : "（摄像头打不开）",
+                System.currentTimeMillis(), null), false);
+    }
+
+    private void setCameraUi(boolean on) {
+        Button b = findViewById(R.id.camera);
+        if (b != null) {
+            b.setText(on ? "📸" : "📷");
+        }
+    }
+
+    /** 设置页的摄像头偏好：常驻/只看一眼、前置/后置。每次现读，不缓存。 */
+    private void readCameraPrefs() {
+        cameraResident = true;
+        cameraFacing = CameraCharacteristics.LENS_FACING_FRONT;
+        try {
+            File f = new File(agentDir(currentAgentId), "config.json");
+            if (f.exists()) {
+                String raw = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
+                if (raw.startsWith("\uFEFF")) {
+                    raw = raw.substring(1);
+                }
+                JSONObject o = new JSONObject(raw.trim());
+                JSONObject c = o.optJSONObject("camera");
+                if (c != null) {
+                    cameraResident = c.optBoolean("resident", true);
+                    cameraFacing = "back".equals(c.optString("facing", "front"))
+                            ? CameraCharacteristics.LENS_FACING_BACK
+                            : CameraCharacteristics.LENS_FACING_FRONT;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        CameraCapture cam = camera;
+        if (cam != null) {
+            cam.setFacing(cameraFacing);
         }
     }
 

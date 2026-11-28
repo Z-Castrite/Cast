@@ -24,29 +24,42 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * 极简拍照器：Camera2 抓一张 JPEG，同步返回字节。
+ * 眼睛：两种模式。
  *
- * 不给可见预览、不常驻——拍完就关。它想看一眼的时候才开，省电，
- * 也少一个后台一直亮着的摄像头。
+ *   1. 常驻（openResident）——用户主动打开后一直开着：一路预览流驱动 3A，
+ *      定时（默认 1.5 秒）抽一帧 JPEG 存进 latestFrame。Python 的 look()
+ *      拿的是最新那一帧，延迟接近零，不再是「每次开机再拍」。
+ *   2. 一次性（takePhoto 且没开常驻）——只为拍一张：开相机、预热、拍两张、
+ *      关相机。这是 v0.9 修黑帧时的那套逻辑。
  *
- * ===== 为什么之前拍出来一片漆黑 =====
+ * ===== 为什么以前拍出来一片漆黑 =====
  *
- * 原来只开一个 JPEG 输出流，配置好 session 立刻 capture 一次就关。
- * 问题是：**没有一个持续在跑的预览流，3A（AE 自动曝光 / AF 对焦 / AWB 白平衡）
- * 根本没时间收敛**。传感器刚上电，曝光参数还是默认值，第一帧就是黑的——
- * 在 OPPO/OnePlus 这类机器上几乎是必然。
+ * 只开一个 JPEG 输出流、配置完立刻 capture 一次就关，没有持续预览流，
+ * 3A（AE/AF/AWB）没时间收敛，第一帧必然黑（OPPO/OnePlus 尤甚）。
+ * 所以两种模式都保一路 YUV 预览流在跑；常驻模式下它顺便解决了「每次都要预热」。
  *
- * 现在改成：
- *   1. 加一路 YUV 小预览流（不需要 SurfaceView，用 ImageReader 吃掉帧，
- *      它只负责让相机持续出图，帧直接丢弃）；
- *   2. setRepeatingRequest 让它先跑 0.9 秒，AE/AF 收敛；
- *   3. 再发两次 STILL_CAPTURE，取最后一张——第一次常偏暗，第二次是稳的。
+ * ===== 前后摄 =====
  *
- * 代价是多花 1 秒多，但"看一眼"本来就要等视觉模型，这点延迟不算什么。
+ * setFacing() 决定用前置还是后置。看人用前置，看环境用后置。
+ * 切换后需要重新 openResident() 才生效。
  */
 public class CameraCapture {
 
     private final Context ctx;
+
+    // ---- 常驻会话 ----
+    private HandlerThread thread;
+    private Handler handler;
+    private CameraDevice device;
+    private CameraCaptureSession session;
+    private ImageReader jpegReader;
+    private ImageReader previewReader;
+    private volatile byte[] latestFrame;
+    private volatile boolean resident;
+    private Runnable frameTask;
+
+    private int facing = CameraCharacteristics.LENS_FACING_FRONT;
+    private int intervalMs = 1500;
 
     public CameraCapture(Context ctx) {
         this.ctx = ctx;
@@ -57,27 +70,258 @@ public class CameraCapture {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
-    /** 拍一张，返回 JPEG 字节；失败返回 null。会阻塞到拍完或超时。 */
+    public synchronized void setFacing(int facing) {
+        this.facing = facing;
+    }
+
+    public synchronized int getFacing() {
+        return facing;
+    }
+
+    public synchronized void setFrameIntervalMs(int ms) {
+        this.intervalMs = Math.max(500, ms);
+    }
+
+    public boolean isResident() {
+        return resident;
+    }
+
+    public byte[] latestFrame() {
+        return latestFrame;
+    }
+
+    // ------------------------------------------------------------ 常驻
+
+    /** 打开常驻：一路预览流 + 定时抽 JPEG 帧。成功返回 true。 */
+    public synchronized boolean openResident() {
+        if (!hasPermission()) {
+            return false;
+        }
+        if (resident) {
+            return true;
+        }
+        close();
+
+        HandlerThread t = new HandlerThread("twobody-cam-resident");
+        t.start();
+        final Handler h = new Handler(t.getLooper());
+        this.thread = t;
+        this.handler = h;
+
+        final CameraManager mgr =
+                (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+        final String id = pickCamera(mgr, facing);
+        if (id == null) {
+            close();
+            return false;
+        }
+        final Size jpegSize = pickSize(mgr, id);
+        final Size previewSize = pickPreviewSize(mgr, id);
+
+        final ImageReader jr = ImageReader.newInstance(
+                jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, 2);
+        final ImageReader pr = ImageReader.newInstance(
+                previewSize.getWidth(), previewSize.getHeight(),
+                ImageFormat.YUV_420_888, 2);
+        this.jpegReader = jr;
+        this.previewReader = pr;
+
+        jr.setOnImageAvailableListener(r -> {
+            try (Image img = r.acquireLatestImage()) {
+                if (img != null) {
+                    ByteBuffer buf = img.getPlanes()[0].getBuffer();
+                    byte[] data = new byte[buf.remaining()];
+                    buf.get(data);
+                    if (data.length > 2048) {
+                        latestFrame = data;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }, h);
+
+        pr.setOnImageAvailableListener(r -> {
+            Image img = null;
+            try {
+                img = r.acquireLatestImage();
+            } catch (Exception ignored) {
+            } finally {
+                if (img != null) {
+                    img.close();
+                }
+            }
+        }, h);
+
+        final CountDownLatch opened = new CountDownLatch(1);
+        final boolean[] ok = {false};
+        try {
+            mgr.openCamera(id, new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice camera) {
+                    device = camera;
+                    List<Surface> targets = new ArrayList<>();
+                    targets.add(pr.getSurface());
+                    targets.add(jr.getSurface());
+                    try {
+                        camera.createCaptureSession(targets,
+                                new CameraCaptureSession.StateCallback() {
+                                    @Override
+                                    public void onConfigured(CameraCaptureSession s) {
+                                        session = s;
+                                        try {
+                                            CaptureRequest.Builder b = camera.createCaptureRequest(
+                                                    CameraDevice.TEMPLATE_PREVIEW);
+                                            b.addTarget(pr.getSurface());
+                                            b.set(CaptureRequest.CONTROL_AF_MODE,
+                                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                                            s.setRepeatingRequest(b.build(), null, h);
+                                            resident = true;
+                                            ok[0] = true;
+                                            scheduleFrame();
+                                        } catch (Exception ignored) {
+                                        } finally {
+                                            opened.countDown();
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onConfigureFailed(CameraCaptureSession s) {
+                                        opened.countDown();
+                                    }
+                                }, h);
+                    } catch (Exception e) {
+                        opened.countDown();
+                    }
+                }
+
+                @Override
+                public void onDisconnected(CameraDevice camera) {
+                    camera.close();
+                    opened.countDown();
+                }
+
+                @Override
+                public void onError(CameraDevice camera, int error) {
+                    camera.close();
+                    opened.countDown();
+                }
+            }, h);
+            opened.await(5, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        }
+        if (!ok[0]) {
+            close();
+            return false;
+        }
+        return true;
+    }
+
+    /** 关掉常驻会话。可以随时调，没开也不会炸。 */
+    public synchronized void close() {
+        resident = false;
+        if (handler != null && frameTask != null) {
+            handler.removeCallbacks(frameTask);
+        }
+        frameTask = null;
+        if (session != null) {
+            try {
+                session.close();
+            } catch (Exception ignored) {
+            }
+            session = null;
+        }
+        if (device != null) {
+            try {
+                device.close();
+            } catch (Exception ignored) {
+            }
+            device = null;
+        }
+        if (jpegReader != null) {
+            try {
+                jpegReader.close();
+            } catch (Exception ignored) {
+            }
+            jpegReader = null;
+        }
+        if (previewReader != null) {
+            try {
+                previewReader.close();
+            } catch (Exception ignored) {
+            }
+            previewReader = null;
+        }
+        if (thread != null) {
+            thread.quitSafely();
+            thread = null;
+            handler = null;
+        }
+        latestFrame = null;
+    }
+
+    /** 定时抽帧：先等 800ms 让 AE 收敛，之后每 intervalMs 抓一张。 */
+    private void scheduleFrame() {
+        if (handler == null) {
+            return;
+        }
+        frameTask = new Runnable() {
+            @Override
+            public void run() {
+                if (!resident || session == null || device == null
+                        || jpegReader == null || previewReader == null) {
+                    return;
+                }
+                try {
+                    CaptureRequest.Builder b = device.createCaptureRequest(
+                            CameraDevice.TEMPLATE_STILL_CAPTURE);
+                    b.addTarget(jpegReader.getSurface());
+                    b.addTarget(previewReader.getSurface());
+                    b.set(CaptureRequest.CONTROL_AF_MODE,
+                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                    session.capture(b.build(), null, handler);
+                } catch (Exception ignored) {
+                }
+                if (handler != null) {
+                    handler.postDelayed(this, intervalMs);
+                }
+            }
+        };
+        handler.postDelayed(frameTask, 800);
+    }
+
+    // ------------------------------------------------------------ 一次性
+
+    /**
+     * 给 Python 的 look() 用：常驻开着就返回最新帧（毫秒级）；
+     * 没开就现拍一张（1~2 秒，含预热）。
+     */
     public byte[] takePhoto() {
+        if (resident && latestFrame != null) {
+            return latestFrame;
+        }
+        return oneShot();
+    }
+
+    /** 拍一张，返回 JPEG 字节；失败返回 null。会阻塞到拍完或超时。 */
+    private byte[] oneShot() {
         if (!hasPermission()) {
             return null;
         }
         final AtomicReference<byte[]> out = new AtomicReference<>();
-        // 等两帧 STILL_CAPTURE；只到一帧也不亏（超时后 out 里那帧照样能用）
         final CountDownLatch gotFrames = new CountDownLatch(2);
 
-        HandlerThread thread = new HandlerThread("twobody-cam");
-        thread.start();
-        final Handler handler = new Handler(thread.getLooper());
+        HandlerThread t = new HandlerThread("twobody-cam");
+        t.start();
+        final Handler h = new Handler(t.getLooper());
 
         CameraManager mgr = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
         final CameraDevice[] devRef = new CameraDevice[1];
         final CameraCaptureSession[] sessRef = new CameraCaptureSession[1];
-        ImageReader jpegReader = null;
-        ImageReader previewReader = null;
+        ImageReader jr = null;
+        ImageReader pr = null;
 
         try {
-            String id = pickCamera(mgr);
+            String id = pickCamera(mgr, facing);
             if (id == null) {
                 return null;
             }
@@ -85,16 +329,15 @@ public class CameraCapture {
             Size jpegSize = pickSize(mgr, id);
             Size previewSize = pickPreviewSize(mgr, id);
 
-            jpegReader = ImageReader.newInstance(
+            jr = ImageReader.newInstance(
                     jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, 2);
-            final ImageReader jr = jpegReader;
-            jr.setOnImageAvailableListener(r -> {
+            final ImageReader jf = jr;
+            jf.setOnImageAvailableListener(r -> {
                 try (Image img = r.acquireLatestImage()) {
                     if (img != null) {
                         ByteBuffer buf = img.getPlanes()[0].getBuffer();
                         byte[] data = new byte[buf.remaining()];
                         buf.get(data);
-                        // 太小的不叫照片，可能是空帧
                         if (data.length > 2048) {
                             out.set(data);
                         }
@@ -103,13 +346,13 @@ public class CameraCapture {
                 } finally {
                     gotFrames.countDown();
                 }
-            }, handler);
+            }, h);
 
-            previewReader = ImageReader.newInstance(
+            pr = ImageReader.newInstance(
                     previewSize.getWidth(), previewSize.getHeight(),
                     ImageFormat.YUV_420_888, 2);
-            final ImageReader pr = previewReader;
-            pr.setOnImageAvailableListener(r -> {
+            final ImageReader pf = pr;
+            pf.setOnImageAvailableListener(r -> {
                 Image img = null;
                 try {
                     img = r.acquireLatestImage();
@@ -119,47 +362,45 @@ public class CameraCapture {
                         img.close();
                     }
                 }
-            }, handler);
+            }, h);
 
             mgr.openCamera(id, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
                     devRef[0] = camera;
                     List<Surface> targets = new ArrayList<>();
-                    targets.add(pr.getSurface());
-                    targets.add(jr.getSurface());
+                    targets.add(pf.getSurface());
+                    targets.add(jf.getSurface());
                     try {
                         camera.createCaptureSession(targets,
                                 new CameraCaptureSession.StateCallback() {
                                     @Override
-                                    public void onConfigured(CameraCaptureSession session) {
-                                        sessRef[0] = session;
-                                        // 1) 先让预览流跑起来，AE/AF 需要这几百毫秒
+                                    public void onConfigured(CameraCaptureSession s) {
+                                        sessRef[0] = s;
                                         try {
-                                            CaptureRequest.Builder pv = camera.createCaptureRequest(
+                                            CaptureRequest.Builder b = camera.createCaptureRequest(
                                                     CameraDevice.TEMPLATE_PREVIEW);
-                                            pv.addTarget(pr.getSurface());
-                                            pv.set(CaptureRequest.CONTROL_AF_MODE,
+                                            b.addTarget(pf.getSurface());
+                                            b.set(CaptureRequest.CONTROL_AF_MODE,
                                                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-                                            session.setRepeatingRequest(pv.build(), null, handler);
+                                            s.setRepeatingRequest(b.build(), null, h);
                                         } catch (Exception e) {
                                             gotFrames.countDown();
                                             gotFrames.countDown();
                                             return;
                                         }
-                                        // 2) 收敛之后再拍，拍两张，第二张才是稳的
-                                        handler.postDelayed(() -> stillCapture(
-                                                camera, session, pr.getSurface(), jr.getSurface(), handler), 900);
-                                        handler.postDelayed(() -> stillCapture(
-                                                camera, session, pr.getSurface(), jr.getSurface(), handler), 1400);
+                                        h.postDelayed(() -> stillCapture(
+                                                camera, s, pf.getSurface(), jf.getSurface(), h), 900);
+                                        h.postDelayed(() -> stillCapture(
+                                                camera, s, pf.getSurface(), jf.getSurface(), h), 1400);
                                     }
 
                                     @Override
-                                    public void onConfigureFailed(CameraCaptureSession session) {
+                                    public void onConfigureFailed(CameraCaptureSession s) {
                                         gotFrames.countDown();
                                         gotFrames.countDown();
                                     }
-                                }, handler);
+                                }, h);
                     } catch (Exception e) {
                         gotFrames.countDown();
                         gotFrames.countDown();
@@ -179,9 +420,8 @@ public class CameraCapture {
                     gotFrames.countDown();
                     gotFrames.countDown();
                 }
-            }, handler);
+            }, h);
 
-            // 900ms 预热 + 两张 + 收尾余量；超时就用已经拿到的
             gotFrames.await(8, TimeUnit.SECONDS);
         } catch (Exception ignored) {
         } finally {
@@ -197,48 +437,51 @@ public class CameraCapture {
                 } catch (Exception ignored) {
                 }
             }
-            if (jpegReader != null) {
+            if (jr != null) {
                 try {
-                    jpegReader.close();
+                    jr.close();
                 } catch (Exception ignored) {
                 }
             }
-            if (previewReader != null) {
+            if (pr != null) {
                 try {
-                    previewReader.close();
+                    pr.close();
                 } catch (Exception ignored) {
                 }
             }
-            thread.quitSafely();
+            t.quitSafely();
         }
         return out.get();
     }
 
-    /** 发一次静态拍照。两张之间靠时间差，不排队。 */
     private void stillCapture(CameraDevice camera, CameraCaptureSession session,
-                              Surface previewSurface, Surface jpegSurface, Handler handler) {
+                              Surface previewSurface, Surface jpegSurface, Handler h) {
         try {
             CaptureRequest.Builder b = camera.createCaptureRequest(
                     CameraDevice.TEMPLATE_STILL_CAPTURE);
             b.addTarget(jpegSurface);
-            b.addTarget(previewSurface);   // 拍照瞬间保持预览流不断，曝光才稳
+            b.addTarget(previewSurface);
             b.set(CaptureRequest.CONTROL_AF_MODE,
                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-            session.capture(b.build(), null, handler);
+            session.capture(b.build(), null, h);
         } catch (Exception ignored) {
         }
     }
 
-    private String pickCamera(CameraManager mgr) throws Exception {
+    // ------------------------------------------------------------ 工具
+
+    /** 按 facing 选相机；没有就退到第一个。 */
+    private String pickCamera(CameraManager mgr, int wantFacing) throws Exception {
         String[] ids = mgr.getCameraIdList();
+        String fallback = ids.length > 0 ? ids[0] : null;
         for (String id : ids) {
-            Integer facing = mgr.getCameraCharacteristics(id)
+            Integer f = mgr.getCameraCharacteristics(id)
                     .get(CameraCharacteristics.LENS_FACING);
-            if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
+            if (f != null && f == wantFacing) {
                 return id;
             }
         }
-        return ids.length > 0 ? ids[0] : null;
+        return fallback;
     }
 
     private Size pickSize(CameraManager mgr, String id) throws Exception {
@@ -252,7 +495,6 @@ public class CameraCapture {
         if (sizes == null || sizes.length == 0) {
             return new Size(1280, 720);
         }
-        // 1600 宽以内最大的一张；没有就取最小的那一档（别拿 4:3 的 4000px 巨图）
         Size best = null;
         for (Size s : sizes) {
             if (s.getWidth() <= 1600) {

@@ -52,6 +52,17 @@
             style="?android:attr/borderlessButtonStyle" />
 
         <Button
+            android:id="@+id/camera"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="📷"
+            android:textSize="16sp"
+            android:minWidth="0dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            style="?android:attr/borderlessButtonStyle" />
+
+        <Button
             android:id="@+id/diary"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -112,6 +123,17 @@
         android:orientation="horizontal"
         android:gravity="center_vertical"
         android:padding="8dp">
+
+        <Button
+            android:id="@+id/mic"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="🎤"
+            android:textSize="16sp"
+            android:minWidth="0dp"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
+            style="?android:attr/borderlessButtonStyle" />
 
         <Button
             android:id="@+id/peek"

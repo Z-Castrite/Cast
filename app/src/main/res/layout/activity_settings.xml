@@ -124,6 +124,24 @@
             android:textColor="#FFFFFF"
             android:textSize="14sp" />
 
+        <Switch
+            android:id="@+id/cam_resident_switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="摄像头常驻（开着就一直取帧；关=只看一眼就关）"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+
+        <Switch
+            android:id="@+id/cam_front_switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="用前置摄像头（关=后置）"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+
         <Button
             android:id="@+id/update"
             android:layout_width="match_parent"
