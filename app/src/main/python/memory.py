@@ -380,6 +380,27 @@ class MemoryStore:
         out.reverse()
         return out
 
+    def entries_on(self, day, limit=30):
+        """某一天写进来的记忆条目，按记录时间正序。日记素材用。
+
+        为什么用这个而不是 read_raw：raw 是没加工过的对话流水，日记不该是对话回放；
+        记忆库里是筛选器当天真正提炼出来的东西——"今天记住了什么"才是日记的骨架。
+        """
+        day = str(day or "").strip()
+        if not day:
+            return []
+        out = []
+        with self.lock:
+            for e in self.data["entries"]:
+                if e.get("day") != day:
+                    continue
+                # 被推翻的旧条目不算今天发生的事
+                if e.get("status") == "superseded":
+                    continue
+                out.append(e)
+        out.sort(key=lambda e: (e.get("created_at") or "", _id_num(e.get("id"))))
+        return out[-limit:] if limit else out
+
     def count_raw(self):
         total = 0
         with self.lock:

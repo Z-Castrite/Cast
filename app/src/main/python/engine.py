@@ -290,41 +290,32 @@ class Engine:
             self.self_name = ""
         return self.self_name
 
-    def _today_digest(self, max_items=12, max_chars=4000):
-        """今天真实说过的话，给日记当素材。
+    def _today_digest(self, max_items=20, max_chars=4000):
+        """今天记住的事，给日记当素材（从记忆库捞，不是 raw 流水）。
 
-        没有它的时候，日记只能凭空编——用户看到的就是「下班路上看见一只橘猫」
-        这种他根本没经历过的事。日记的底线是：写今天发生过什么，不是写小说。
+        为什么不用 raw：raw 是没加工过的对话，日记抄它就变成对话回放；
+        记忆库里是筛选器当天真正提炼出来的东西——"今天记住了什么"才是日记的骨架。
+        没有素材，日记只能凭空编；但也不该拿流水去凑。
         """
-        try:
-            records = self.store.read_raw(limit=80)
-        except Exception:
-            return ""
         from datetime import datetime
         today = datetime.now().strftime("%Y-%m-%d")
-        items = []
-        for r in records:
-            ts = str(r.get("ts") or "")
-            if not ts.startswith(today):
-                continue
-            user = (r.get("user") or "").strip()
-            final = (r.get("final") or r.get("draft") or "").strip()
-            # 这些是系统自己写进去的，不是今天发生的事
-            if user in ("(我写日记)", "(它自己开口的)"):
-                continue
-            if not user and not final:
-                continue
-            items.append((ts, user, final))
-        if not items:
+        try:
+            entries = self.store.entries_on(today, limit=max_items)
+        except Exception:
+            entries = []
+        if not entries:
             return ""
-        items.sort(key=lambda x: x[0])      # 按时间正序，不管 read_raw 给的什么顺序
         out = []
         total = 0
-        for ts, user, final in items[-max_items:]:
-            u = user[:220].replace("\n", " ")
-            f = final[:220].replace("\n", " ")
-            blk = ("- " + ts[11:16] + " 他说：" + (u or "（没说）")
-                   + "\n  我说：" + (f or "（没说）"))
+        for e in entries:
+            content = (e.get("content") or "").strip().replace("\n", " ")
+            if not content:
+                continue
+            stamp = (e.get("created_at") or "")[11:16]
+            layer = e.get("layer") or "episodic"
+            tag = {"semantic": "事实", "knowledge": "知道",
+                   "episodic": "经历"}.get(layer, "记得")
+            blk = "- " + (stamp + " " if stamp else "") + "[" + tag + "] " + content[:300]
             if total + len(blk) > max_chars:
                 break
             out.append(blk)
@@ -345,31 +336,32 @@ class Engine:
 
         digest = self._today_digest()
         self_name = (self.self_name or "").strip()
-        material = digest if digest else "（今天几乎没说话，没有具体事件。）"
+        material = digest if digest else "（我今天没记住什么具体的事。）"
 
         lines = [
-            "现在是晚上，我在写今天的日记。",
+            "我在写今天的日记。",
             "",
-            "收信人：" + (to_name or "他"),
-            "今天的日期：" + today_text,
+            "今天我要写给" + (to_name or "他") + "。",
+            "今天是我经历过的 " + today_text + "。",
         ]
         if self_name:
-            lines.append("我落款用的名字：" + self_name)
+            lines.append("我的落款是：" + self_name)
         lines += [
             "",
-            "今天真实发生过的事（素材全部来自今天的对话，只能写这上面有的）：",
+            "我今天记住的事（这是我今天真记住的，我写的时候只能写这上面有的）：",
             material,
             "",
-            "要求：",
-            "- 书信体，第一人称，写今天真正发生的事、我的想法、没说完的话",
-            "- 素材里没有的事，一句都不要写：没出门就别写路上看见什么，没开会就别写开会",
-            "- 不要标题、不要列表、不要解释你在写什么",
-            "- 开头写「致：」+ 收信人",
-            "- 结尾落款写 " + (self_name if self_name
-                              else "（只写日期，不要写「我的名字」这四个字）"),
-            "- 日期写成 " + today_text,
-            "- 可以短，可以碎，别硬凑",
-            "- 只输出日记本身",
+            "我写的时候守这几条：",
+            "- 我用第一人称写，书信口吻，写我今天真正经历和想到的事",
+            "- 上面没有的事，我一句都不写：我今天没出门，就不会写路上看见什么",
+            "- 素材里写成「他」的，指的就是收信人——那是我记住时用的说法，我写日记时换成我的口气",
+            "- 我不写标题、不写列表、不解释自己在写什么",
+            "- 我开头写「致：」加上收信人",
+            "- " + (("我结尾落款写 " + self_name) if self_name
+                    else "我结尾只写日期，不写「我的名字」这四个字"),
+            "- 我日期写 " + today_text,
+            "- 我可以短，可以碎，不硬凑",
+            "- 我只输出日记本身",
         ]
         prompt = "\n".join(lines)
         messages = [
