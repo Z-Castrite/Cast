@@ -21,6 +21,7 @@ import affect as affectmod
 import cfg as cfgmod
 import consolidate as consol
 import impromptu
+import llm
 import memory
 import rerank as rerankmod
 import screener
