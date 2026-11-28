@@ -92,6 +92,9 @@ public class MainActivity extends Activity {
     private boolean callMode = false;
     /** 常驻语音通话（录音分段 + 离线识别 + 听觉链路）。 */
     private volatile boolean voiceCall = false;
+    private final Object callLock = new Object();
+    private VoskAsr.Stream callStream;
+    private long lastPartialAt = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -161,9 +164,39 @@ public class MainActivity extends Activity {
         // 主动搭话：后台攒着的消息，拉出来显示
         startProactivePoller();
 
-        // 离线 ASR：异步解压模型（首次几十秒）。没就绪时录音只给声学摘要。
+        // 离线 ASR：模型是「插件」，第一次用到时下载 43MB 到 filesDir（不再打进 APK 让系统自解压）
         asr = new VoskAsr(this);
-        asr.init();
+        if (asr.modelFilesExist()) {
+            asr.loadModel();
+        } else {
+            addMessage(new Message(false,
+                    "（语音模型还没下载，先拉 43MB，第一次用要等一会）",
+                    System.currentTimeMillis(), null), false);
+            asr.downloadModel(new VoskAsr.DownloadListener() {
+                @Override
+                public void onProgress(int percent) {
+                    ui.post(() -> setStatus("下载语音模型 " + percent + "%"));
+                }
+
+                @Override
+                public void onDone(boolean ok, String message) {
+                    if (ok) {
+                        asr.loadModel();
+                        ui.post(() -> {
+                            setStatus("空闲");
+                            addMessage(new Message(false, "（语音模型就绪）",
+                                    System.currentTimeMillis(), null), false);
+                        });
+                    } else {
+                        ui.post(() -> {
+                            setStatus("空闲");
+                            addMessage(new Message(false, "（语音模型下载失败：" + message + "）",
+                                    System.currentTimeMillis(), null), false);
+                        });
+                    }
+                }
+            });
+        }
 
         // 冷启动就带着"重写日记"的请求（比如从日记页点按钮时 Main 已被回收）
         Intent start = getIntent();
@@ -230,20 +263,22 @@ public class MainActivity extends Activity {
                 try {
                     if (asr == null) {
                         asr = new VoskAsr(MainActivity.this);
-                        asr.init();
                     }
-                    // 模型首次解压要几十秒：最多等 25 秒，别让第一次录音白录
-                    for (int i = 0; i < 50 && !asr.isReady(); i++) {
-                        try {
-                            Thread.sleep(500);
-                        } catch (InterruptedException e) {
-                            break;
-                        }
-                    }
-                    if (asr.isReady()) {
-                        words = asr.recognize(audio.pcm());
+                    if (!asr.modelFilesExist()) {
+                        asrError = "模型还没下载";
                     } else {
-                        asrError = asr.error();
+                        if (!asr.isReady()) {
+                            asr.loadModel();
+                        }
+                        // 模型加载要几秒：最多等 15 秒
+                        for (int i = 0; i < 30 && !asr.isReady(); i++) {
+                            Thread.sleep(500);
+                        }
+                        if (asr.isReady()) {
+                            words = asr.recognize(audio.pcm());
+                        } else {
+                            asrError = asr.error();
+                        }
                     }
                 } catch (Throwable e) {
                     asrError = String.valueOf(e.getMessage());
@@ -997,6 +1032,27 @@ public class MainActivity extends Activity {
         if (audio == null) {
             audio = new AudioCapture(this);
         }
+        // 流式识别：每 100ms 喂一块，段内实时出临时文字（显示在状态栏）
+        audio.setBlockListener((pcm, active) -> {
+            if (!voiceCall || !active) {
+                return;
+            }
+            synchronized (callLock) {
+                if (callStream == null && asr != null && asr.isReady()) {
+                    callStream = asr.newStream();
+                }
+                if (callStream != null) {
+                    String partial = callStream.feed(pcm);
+                    long now = System.currentTimeMillis();
+                    if (partial != null && !partial.isEmpty() && now - lastPartialAt > 600) {
+                        lastPartialAt = now;
+                        final String p = partial.length() > 10
+                                ? partial.substring(partial.length() - 10) : partial;
+                        ui.post(() -> setStatus("听：" + p));
+                    }
+                }
+            }
+        });
         boolean ok = audio.startStreaming(this::onCallUtterance);
         if (!ok) {
             addMessage(new Message(false, "（麦克风打不开）",
@@ -1012,36 +1068,35 @@ public class MainActivity extends Activity {
 
     private void stopVoiceCall() {
         voiceCall = false;
+        synchronized (callLock) {
+            if (callStream != null) {
+                callStream.close();
+                callStream = null;
+            }
+        }
         if (audio != null) {
+            audio.setBlockListener(null);
             audio.stopStreaming();
         }
         callBtn.setText("🎧");
         setStatus("空闲");
     }
 
-    /** 通话里说完一句：离线识别 + 逐词标签 → 听觉链路。没识别到人话就忽略。 */
+    /** 通话里说完一句：收流式结果（词级时间戳），再走听觉链路。没识别到人话就忽略。 */
     private void onCallUtterance(short[] pcm) {
         if (!voiceCall) {
             return;
         }
         new Thread(() -> {
             List<VoskAsr.Word> words = null;
-            try {
-                if (asr == null) {
-                    asr = new VoskAsr(MainActivity.this);
-                    asr.init();
+            synchronized (callLock) {
+                if (callStream != null) {
+                    words = callStream.finish();
+                    callStream = null;
                 }
-                for (int i = 0; i < 20 && !asr.isReady(); i++) {
-                    try {
-                        Thread.sleep(500);
-                    } catch (InterruptedException e) {
-                        break;
-                    }
-                }
-                if (asr.isReady()) {
-                    words = asr.recognize(pcm);
-                }
-            } catch (Throwable ignored) {
+            }
+            if ((words == null || words.isEmpty()) && asr != null && asr.isReady()) {
+                words = asr.recognize(pcm);   // 兜底：流式没结果再整段识别
             }
             final String text = joinWords(words);
             if (text == null) {

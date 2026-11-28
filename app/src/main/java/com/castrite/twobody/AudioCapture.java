@@ -49,10 +49,20 @@ public class AudioCapture {
         void onUtterance(short[] pcm);
     }
 
+    /** 常驻通话：每 100ms 一块 PCM，active 表示当前在说话段里（流式识别用）。 */
+    public interface BlockListener {
+        void onBlock(short[] pcm, boolean active);
+    }
+
     private volatile boolean streaming;
     private UtteranceListener utteranceListener;
+    private volatile BlockListener blockListener;
     private AudioRecord streamRec;
     private Thread streamThread;
+
+    public void setBlockListener(BlockListener listener) {
+        this.blockListener = listener;
+    }
 
     public AudioCapture(Context ctx) {
         this.ctx = ctx;
@@ -266,6 +276,17 @@ public class AudioCapture {
                 rms += v * v;
             }
             rms = Math.sqrt(rms / Math.max(1, n));
+
+            // 流式识别要每一块音频（含静音），active 表示这一块在处理前是否已经在段内
+            BlockListener bl = blockListener;
+            if (bl != null) {
+                short[] copy = new short[n];
+                System.arraycopy(buf, 0, copy, 0, n);
+                try {
+                    bl.onBlock(copy, active);
+                } catch (Throwable ignored) {
+                }
+            }
 
             if (!active) {
                 if (rms > VOICE_RMS) {
