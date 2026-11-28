@@ -26,3 +26,7 @@ HANDOFF.md
 
 _local/
 scripts/local.ps1
+
+# Python cache
+__pycache__/
+*.pyc
