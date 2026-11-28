@@ -110,13 +110,21 @@ public class CameraCapture {
 
         final CameraManager mgr =
                 (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
-        final String id = pickCamera(mgr, facing);
-        if (id == null) {
+        final String id;
+        final Size jpegSize;
+        final Size previewSize;
+        try {
+            id = pickCamera(mgr, facing);
+            if (id == null) {
+                close();
+                return false;
+            }
+            jpegSize = pickSize(mgr, id);
+            previewSize = pickPreviewSize(mgr, id);
+        } catch (Exception e) {
             close();
             return false;
         }
-        final Size jpegSize = pickSize(mgr, id);
-        final Size previewSize = pickPreviewSize(mgr, id);
 
         final ImageReader jr = ImageReader.newInstance(
                 jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, 2);
