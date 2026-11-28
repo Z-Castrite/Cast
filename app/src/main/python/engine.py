@@ -38,6 +38,7 @@ class Engine:
         self.cfg = None
         self.store = None
         self.mind = None
+        self.self_name = ""
         self.pool = None
         self._pending = 0
         self._started = False
@@ -277,6 +278,59 @@ class Engine:
 
     # ---------------------------------------------------------------- 日记
 
+    def set_self_name(self, name):
+        """我自己的名字（Java 侧从 AgentDb 传）。日记落款要用它。
+
+        不传的后果很具体：提示词里只能写「落款：我的名字」，
+        模型就老老实实把「我的名字」这四个字抄上去。
+        """
+        try:
+            self.self_name = str(name or "").strip()
+        except Exception:
+            self.self_name = ""
+        return self.self_name
+
+    def _today_digest(self, max_items=12, max_chars=4000):
+        """今天真实说过的话，给日记当素材。
+
+        没有它的时候，日记只能凭空编——用户看到的就是「下班路上看见一只橘猫」
+        这种他根本没经历过的事。日记的底线是：写今天发生过什么，不是写小说。
+        """
+        try:
+            records = self.store.read_raw(limit=80)
+        except Exception:
+            return ""
+        from datetime import datetime
+        today = datetime.now().strftime("%Y-%m-%d")
+        items = []
+        for r in records:
+            ts = str(r.get("ts") or "")
+            if not ts.startswith(today):
+                continue
+            user = (r.get("user") or "").strip()
+            final = (r.get("final") or r.get("draft") or "").strip()
+            # 这些是系统自己写进去的，不是今天发生的事
+            if user in ("(我写日记)", "(它自己开口的)"):
+                continue
+            if not user and not final:
+                continue
+            items.append((ts, user, final))
+        if not items:
+            return ""
+        items.sort(key=lambda x: x[0])      # 按时间正序，不管 read_raw 给的什么顺序
+        out = []
+        total = 0
+        for ts, user, final in items[-max_items:]:
+            u = user[:220].replace("\n", " ")
+            f = final[:220].replace("\n", " ")
+            blk = ("- " + ts[11:16] + " 他说：" + (u or "（没说）")
+                   + "\n  我说：" + (f or "（没说）"))
+            if total + len(blk) > max_chars:
+                break
+            out.append(blk)
+            total += len(blk)
+        return "\n".join(out)
+
     def write_diary(self, to_name="铸豊"):
         """晚上九点的日记：书信体，写给 to_name。今天写过就跳过。"""
         from datetime import datetime
@@ -289,18 +343,35 @@ class Engine:
         if os.path.exists(path):
             return {"ok": False, "reason": "今天已经写过"}
 
-        prompt = (
-            "现在是晚上九点。我写今天的日记。\n\n"
-            "格式严格按这个来，不要加标题、不要列表：\n\n"
-            "致：" + to_name + "\n\n"
-            "（正文：今天发生了什么、我想到了什么、有什么没说完的）\n\n"
-            "（落款：我的名字）\n"
-            "（日期：" + today_text + "）\n\n"
-            "要求：\n"
-            "- 用第一人称，书信口吻\n"
-            "- 可以短，可以碎，别硬凑\n"
-            "- 只输出日记本身\n"
-        )
+        digest = self._today_digest()
+        self_name = (self.self_name or "").strip()
+        material = digest if digest else "（今天几乎没说话，没有具体事件。）"
+
+        lines = [
+            "现在是晚上，我在写今天的日记。",
+            "",
+            "收信人：" + (to_name or "他"),
+            "今天的日期：" + today_text,
+        ]
+        if self_name:
+            lines.append("我落款用的名字：" + self_name)
+        lines += [
+            "",
+            "今天真实发生过的事（素材全部来自今天的对话，只能写这上面有的）：",
+            material,
+            "",
+            "要求：",
+            "- 书信体，第一人称，写今天真正发生的事、我的想法、没说完的话",
+            "- 素材里没有的事，一句都不要写：没出门就别写路上看见什么，没开会就别写开会",
+            "- 不要标题、不要列表、不要解释你在写什么",
+            "- 开头写「致：」+ 收信人",
+            "- 结尾落款写 " + (self_name if self_name
+                              else "（只写日期，不要写「我的名字」这四个字）"),
+            "- 日期写成 " + today_text,
+            "- 可以短，可以碎，别硬凑",
+            "- 只输出日记本身",
+        ]
+        prompt = "\n".join(lines)
         messages = [
             {"role": "system", "content": (self.mind.persona or "").strip()},
             {"role": "user", "content": prompt},

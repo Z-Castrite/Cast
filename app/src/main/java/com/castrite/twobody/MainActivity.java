@@ -339,11 +339,14 @@ public class MainActivity extends Activity {
     private void startEngine(long agentId) {
         if (engines.containsKey(agentId)) {
             engine = engines.get(agentId);
+            applySelfName(engines.get(agentId), agentId);
             setStatus("空闲");
             return;
         }
         setStatus("加载中…");
         final File dir = agentDir(agentId);
+        final Agent meAgent = agentDb.get(agentId);
+        final String selfName = meAgent == null ? "" : meAgent.name;
         new Thread(() -> {
             try {
                 if (!Python.isStarted()) {
@@ -356,6 +359,11 @@ public class MainActivity extends Activity {
                 // 把拍照器交给它——主意识自己想看的时候调 look
                 try {
                     eng.callAttr("set_camera", new CameraCapture(MainActivity.this));
+                } catch (Throwable ignored) {
+                }
+                // 它自己的名字：日记落款要用，不然落款就是字面的「我的名字」
+                try {
+                    eng.callAttr("set_self_name", selfName);
                 } catch (Throwable ignored) {
                 }
                 String total = st.callAttr("get", "total").toString();
@@ -381,6 +389,18 @@ public class MainActivity extends Activity {
                 });
             }
         }).start();
+    }
+
+    /** 把智能体的名字同步给 Python（日记落款用）。改名之后也能拿到最新值。 */
+    private void applySelfName(PyObject eng, long agentId) {
+        if (eng == null) {
+            return;
+        }
+        Agent a = agentDb.get(agentId);
+        try {
+            eng.callAttr("set_self_name", a == null ? "" : a.name);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void loadHistory(long agentId) {
