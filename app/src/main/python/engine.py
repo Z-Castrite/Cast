@@ -21,6 +21,7 @@ import affect as affectmod
 import cfg as cfgmod
 import consolidate as consol
 import impromptu
+import language as languagemod
 import llm
 import memory
 import rerank as rerankmod
@@ -290,12 +291,23 @@ class Engine:
             self.self_name = ""
         return self.self_name
 
-    def _today_digest(self, max_items=20, max_chars=4000):
-        """今天记住的事，给日记当素材（从记忆库捞，不是 raw 流水）。
+    def _diary_names(self, to_name=None):
+        """收信人和自称，全部从运行时拿，绝不写死。
 
-        为什么不用 raw：raw 是没加工过的对话，日记抄它就变成对话回放；
-        记忆库里是筛选器当天真正提炼出来的东西——"今天记住了什么"才是日记的骨架。
-        没有素材，日记只能凭空编；但也不该拿流水去凑。
+        收信人：调用方传入 > 设置页存的 user_name.txt。
+        自称：AgentDb 里那个智能体的名字。
+        两个都空就不出现名字——宁可没有称呼，也不要凭空安一个。
+        """
+        to_name = (to_name or "").strip()
+        if not to_name:
+            to_name = (self._read_user_name() or "").strip()
+        self_name = (self.self_name or "").strip()
+        return to_name, self_name
+
+    def _today_memory_text(self, max_items=20, max_chars=4000):
+        """「今天记住的事」——记忆模型的今日视图，给主意识当工具结果。
+
+        从记忆库捞，不是 raw 流水：记忆库里是筛选器当天真正提炼出来的东西。
         """
         from datetime import datetime
         today = datetime.now().strftime("%Y-%m-%d")
@@ -304,7 +316,7 @@ class Engine:
         except Exception:
             entries = []
         if not entries:
-            return ""
+            return "今天没记住什么具体的事。"
         out = []
         total = 0
         for e in entries:
@@ -320,78 +332,123 @@ class Engine:
                 break
             out.append(blk)
             total += len(blk)
-        return "\n".join(out)
+        return "\n".join(out) or "今天没记住什么具体的事。"
 
-    def write_diary(self, to_name="铸豊"):
-        """晚上九点的日记：书信体，写给 to_name。今天写过就跳过。"""
+    def _diary_wake_prompt(self, to_name, self_name, now):
+        """叫醒主意识写日记的那句话。
+
+        时间取手机系统时间（datetime.now() 读的就是本机时钟），
+        名字取运行时值；两个都没传就不写名字，别编。
+        """
+        weekday = "一二三四五六日"[now.weekday()]
+        lines = [
+            "现在是我手机上的时间：%s（星期%s）。" % (
+                now.strftime("%Y/%m/%d %H:%M"), weekday),
+            "我要写今天的日记了。",
+        ]
+        if to_name:
+            lines.append("这封信我写给" + to_name + "。")
+        else:
+            lines.append("我不知道这封信该写给谁，就写给自己。")
+        if self_name:
+            lines.append("我的落款是" + self_name + "。")
+        else:
+            lines.append("我没有落款的名字，就只写日期。")
+        lines += [
+            "",
+            "写之前我想先回忆一下今天：我可以调 recall_today 取今天记住的事，",
+            "也可以调 recall 查我更想记起来的细节。",
+            "今天真实发生过、我真正记住的事，我才写；没有的，我不编。",
+        ]
+        return "\n".join(lines)
+
+    def write_diary(self, to_name=None, force=False):
+        """写今天的日记。走完整流程：
+
+            主意识被唤醒 → 调记忆模型取素材 → 语言模型转译 → 情绪模型判情绪
+            → 主意识落笔 → 日记和写日记时的想法一起进记忆
+
+        force=True 表示用户手动要求重写（日记页的「重写今天」）。
+        """
         from datetime import datetime
         now = datetime.now()
-        today_file = now.strftime("%Y-%m-%d")     # 文件名里用 -（斜杠不能进文件名）
+        today_file = now.strftime("%Y-%m-%d")     # 文件名用 -（斜杠不能进文件名）
         today_text = now.strftime("%Y/%m/%d")     # 正文里的日期用 年/月/日
         diary_dir = os.path.join(self.base_dir, "diary")
         os.makedirs(diary_dir, exist_ok=True)
         path = os.path.join(diary_dir, today_file + ".md")
-        if os.path.exists(path):
-            return {"ok": False, "reason": "今天已经写过"}
+        if os.path.exists(path) and not force:
+            return {"ok": False, "reason": "今天已经写过（要重写去日记页点「重写今天」）"}
 
-        digest = self._today_digest()
-        self_name = (self.self_name or "").strip()
-        material = digest if digest else "（我今天没记住什么具体的事。）"
+        to_name, self_name = self._diary_names(to_name)
+        wake = self._diary_wake_prompt(to_name, self_name, now)
 
-        lines = [
-            "我在写今天的日记。",
-            "",
-            "今天我要写给" + (to_name or "他") + "。",
-            "今天是我经历过的 " + today_text + "。",
-        ]
-        if self_name:
-            lines.append("我的落款是：" + self_name)
-        lines += [
-            "",
-            "我今天记住的事（这是我今天真记住的，我写的时候只能写这上面有的）：",
-            material,
-            "",
-            "我写的时候守这几条：",
-            "- 我用第一人称写，书信口吻，写我今天真正经历和想到的事",
-            "- 上面没有的事，我一句都不写：我今天没出门，就不会写路上看见什么",
-            "- 素材里写成「他」的，指的就是收信人——那是我记住时用的说法，我写日记时换成我的口气",
-            "- 我不写标题、不写列表、不解释自己在写什么",
-            "- 我开头写「致：」加上收信人",
-            "- " + (("我结尾落款写 " + self_name) if self_name
-                    else "我结尾只写日期，不写「我的名字」这四个字"),
-            "- 我日期写 " + today_text,
-            "- 我可以短，可以碎，不硬凑",
-            "- 我只输出日记本身",
-        ]
-        prompt = "\n".join(lines)
-        messages = [
-            {"role": "system", "content": (self.mind.persona or "").strip()},
-            {"role": "user", "content": prompt},
-        ]
+        # 1) 主意识收到提示词被唤醒；2) 它自己决定查什么，调记忆模型拿素材
         try:
-            out = llm.chat(
-                self.cfg["api"], self.cfg, messages,
-                model=self.cfg["mind"]["model"],
-                temperature=0.85,
-                max_tokens=1200,
+            draft, thoughts = self.mind.compose_diary(
+                wake,
+                recall_fn=self.recall,
+                today_fn=self._today_memory_text,
+                to_name=to_name,
+                self_name=self_name,
             )
         except Exception as e:
-            return {"ok": False, "reason": "调用失败: %s" % e}
+            return {"ok": False, "reason": "主意识没醒过来：%s" % e}
+        draft = (draft or "").strip()
+        if not draft:
+            return {"ok": False, "reason": "主意识没写出东西"}
 
-        text = (out or "").strip()
-        if not text:
+        # 3) 语言模型转译：事实不动，只改说法
+        text = draft
+        try:
+            polished = languagemod.polish(draft, self.cfg["api"], self.cfg)
+        except Exception:
+            polished = ""
+        if polished and polished.strip():
+            text = polished.strip()
+
+        # 4) 情绪模型判断情绪（写完这篇是什么心情）
+        aff = {}
+        try:
+            aff = affectmod.judge(self.cfg["api"], self.cfg, text, scene="diary")
+        except Exception:
+            aff = {}
+        affect_line = affectmod.format_affect(aff)
+
+        # 5) 主意识落笔（失败就回退到转译稿，日记不能因此丢掉）
+        try:
+            final_text = self.mind.finalize_diary(
+                text, to_name=to_name, self_name=self_name,
+                today_text=today_text, affect_line=affect_line)
+        except Exception:
+            final_text = text
+        final_text = (final_text or text or "").strip()
+        if not final_text:
             return {"ok": False, "reason": "写空了"}
 
         with open(path, "w", encoding="utf-8") as f:
-            f.write(text + "\n")
+            f.write(final_text + "\n")
 
-        # 日记也进记忆：以后它能翻到"我那天写过什么"
+        # 6) 日记和写日记时的想法，一起交给记忆模型存进记忆
         try:
-            self.store.append_raw("(我写日记)", text, text)
+            self.store.append_episodic({
+                "content": final_text,
+                "type": "diary",
+                "keywords": ["日记", today_file],
+                "path": ["写作", "日记"],
+                "importance": 0.7,
+                "emotions": aff.get("emotions") or {},
+                "affect_note": aff.get("note") or "",
+            }, source="diary", layer="episodic", confirmed=True)
+        except Exception:
+            pass
+        try:
+            self.store.append_raw("(我在写日记)", thoughts or draft, final_text)
         except Exception:
             pass
 
-        return {"ok": True, "path": path, "text": text, "day": today_file}
+        return {"ok": True, "path": path, "text": final_text,
+                "day": today_file, "rewritten": bool(force)}
 
     def diaries(self):
         """所有写过的日记日期，新的在前。"""

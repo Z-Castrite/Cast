@@ -236,6 +236,20 @@ LISTEN_TOOL = {
 }
 
 
+TODAY_MEMORY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "recall_today",
+        "description": (
+            "取我今天记住的事（记忆模型里今天这一天的条目）。"
+            "写日记之前想知道今天到底发生过什么，先调它。"
+            "返回我今天记下的条目列表，没有就返回『今天没记住什么』。"
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+
 def split_blocks(text, max_chars=500):
     """按段落切块，送索引用。"""
     blocks = []
@@ -310,6 +324,152 @@ class Mind:
         msgs.extend(self.history[-self.history_limit:])
         msgs.append({"role": "user", "content": user_input})
         return msgs
+
+    # ---------------------------------------------------------------- 写日记
+
+    def _diary_system_prompt(self, to_name="", self_name=""):
+        """主意识写日记时的系统提示：第一人称、只写记住的事。
+
+        名字一律由调用方传进来（运行时数据），这里不写死任何具体的人。
+        """
+        parts = [self.persona.strip()]
+        rules = [
+            "## 我在写今天的日记",
+            "",
+            "这是我自己的日记。我写的时候守这几条：",
+            "- 我用第一人称写，书信口吻",
+            "- 我只写今天真实发生、我真正记住的事；记忆里没有的事，我一句都不写",
+            "- 我不写标题、不写列表、不解释自己在写什么",
+            "- 我可以短，可以碎，不硬凑",
+            "- 我只输出日记本身",
+        ]
+        if to_name:
+            rules.append("- 我开头写「致：」加上" + to_name)
+        if self_name:
+            rules.append("- 我结尾落款写 " + self_name)
+        rules.append("- 日期写今天的日期")
+        parts.append("\n".join(rules))
+        parts.append(
+            "## 我的记忆\n\n"
+            "我有两个工具：`recall_today()` 取我今天记住的事，"
+            "`recall(query)` 按我想回忆的内容查长期记忆。\n"
+            "写之前如果我不确定今天发生过什么，先调 `recall_today`；"
+            "想更具体一点再用 `recall`。查到什么写什么，查不到就不写那件事。"
+        )
+        return "\n\n".join(p for p in parts if p)
+
+    def compose_diary(self, wake_prompt, recall_fn=None, today_fn=None,
+                      to_name="", self_name="", max_rounds=3):
+        """主意识被叫起来写日记：先自己决定要查什么（记忆模型），再动笔。
+
+        返回 (draft, thoughts)：
+          draft    —— 写出来的草稿
+          thoughts —— 中途想的东西（存记忆时一起留底）
+        """
+        self.last_recalls = []
+        messages = [
+            {"role": "system",
+             "content": self._diary_system_prompt(to_name, self_name)},
+            {"role": "user", "content": wake_prompt},
+        ]
+        tools = []
+        if recall_fn is not None:
+            tools.append(MEMORY_TOOL)
+        if today_fn is not None:
+            tools.append(TODAY_MEMORY_TOOL)
+
+        thoughts = ""
+        for _ in range(max(1, max_rounds)):
+            try:
+                msg = llm.chat_message(
+                    self.api, self.api_cfg, messages,
+                    model=self.cfg["mind"]["model"],
+                    temperature=self.cfg["mind"]["temperature"],
+                    max_tokens=self.cfg["mind"]["max_tokens"],
+                    tools=tools or None,
+                )
+            except Exception as e:
+                print(f"\n[写日记·主意识调用失败] {e}")
+                return "", thoughts
+
+            calls = msg.get("tool_calls") or []
+            thoughts += (msg.get("content") or "")
+            if not calls:
+                return (msg.get("content") or "").strip(), thoughts
+
+            messages.append({
+                "role": "assistant",
+                "content": msg.get("content") or "",
+                "tool_calls": calls,
+            })
+            for tc in calls:
+                fn = tc.get("function", {}) or {}
+                name = fn.get("name")
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    args = {}
+                if name == "recall_today" and today_fn is not None:
+                    result = today_fn()
+                    self.last_recalls.append(("今天", str(result)[:60]))
+                elif name == "recall" and recall_fn is not None:
+                    q = (args.get("query") or "").strip()
+                    result = recall_fn(q) if q else "（检索词为空）"
+                    self.last_recalls.append((q, str(result)[:60]))
+                else:
+                    result = f"（这个工具现在不能用：{name}）"
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.get("id"),
+                    "content": str(result),
+                })
+        return thoughts.strip(), thoughts
+
+    def finalize_diary(self, draft, to_name="", self_name="",
+                       today_text="", affect_line=""):
+        """主意识落笔：把转译后的稿子抄成最终版。
+
+        这一步不是多余的调用——草稿过完语言模型会带上别人的口气，
+        最后得由主意识自己认一遍，才算「我写的」。
+        失败了就回退草稿，日记不能因为这个丢掉。
+        """
+        if not (draft or "").strip():
+            return draft
+        lines = [
+            "这是我自己刚刚写好的日记草稿：",
+            "",
+            draft.strip(),
+            "",
+        ]
+        if affect_line:
+            lines += ["我写完这些，心里：" + affect_line, ""]
+        lines += [
+            "现在我用我自己的笔，把它抄成最终版。",
+            "- 草稿里的事实一个字都不新增、不删改",
+            "- 第一人称、书信口吻，不用书面报告腔",
+            "- 不加标题、不列点、不解释我在抄什么",
+        ]
+        if to_name:
+            lines.append("- 开头写「致：」加上" + to_name)
+        if self_name:
+            lines.append("- 落款写 " + self_name)
+        if today_text:
+            lines.append("- 日期写 " + today_text)
+        lines.append("- 只输出日记本身")
+        prompt = "\n".join(lines)
+        try:
+            out = llm.chat(
+                self.api, self.api_cfg,
+                [{"role": "system", "content": (self.persona or "").strip()},
+                 {"role": "user", "content": prompt}],
+                model=self.cfg["mind"]["model"],
+                temperature=self.cfg["mind"]["temperature"],
+                max_tokens=self.cfg["mind"]["max_tokens"],
+            )
+        except Exception as e:
+            print(f"\n[写日记·落笔失败，回退草稿] {e}")
+            return draft
+        return (out or "").strip() or draft
 
     # ---------------------------------------------------------------- 入口
 

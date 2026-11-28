@@ -44,6 +44,38 @@ _VERNACULAR_SYS = """我在把下面这段文言文改写成现代白话文。
 6. 我只输出白话文本身，不解释，不加标题。"""
 
 
+_POLISH_SYS = """我在把我刚写完的日记整理成我自己的话。
+
+要求：
+1. 保留全部具体信息：人、时间、地点、发生的事、因果，一个都不能增，一个都不能减。
+2. 保持第一人称、书信口吻，不写成书面报告，不写成文章。
+3. 我删掉套话、解释性句子、总结句，以及「首先」「其次」「总之」这类词。
+4. 我不加标题、不列点、不解释我在整理什么。
+5. 我只输出日记本身。"""
+
+
+def polish(text, api, cfg):
+    """把一段文字收紧成我自己的口气：事实不动，只改说法。
+
+    和 roundtrip 的区别：roundtrip 走文言绕一圈，用于对话输出；
+    polish 只做一步，用于日记这种要保留完整细节的长文本——文言往返会丢细节。
+    """
+    if not text or not text.strip():
+        return text
+    model = cfg.get("language_model") or (cfg.get("mind") or {}).get("model")
+    try:
+        return llm.chat(
+            api, cfg,
+            [{"role": "system", "content": _POLISH_SYS},
+             {"role": "user", "content": text}],
+            model=model,
+            temperature=cfg.get("language_temperature", 0.6),
+            max_tokens=cfg.get("language_max_tokens", 1200),
+        ).strip()
+    except Exception:
+        return text
+
+
 def to_classical(text, api, cfg):
     """白话 → 文言。"""
     if not text or not text.strip():

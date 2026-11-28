@@ -2,6 +2,7 @@ package com.castrite.twobody;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -39,6 +40,15 @@ public class DiaryActivity extends Activity {
 
         list = findViewById(R.id.list);
         findViewById(R.id.back).setOnClickListener(v -> finish());
+
+        // 重写今天：回主界面让引擎重新走一遍写日记的流程（覆盖今天那篇）
+        findViewById(R.id.rewrite).setOnClickListener(v -> {
+            Intent i = new Intent(DiaryActivity.this, MainActivity.class);
+            i.putExtra("rewrite_diary", true);
+            i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(i);
+            finish();
+        });
 
         refresh();
 

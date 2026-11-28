@@ -35,6 +35,22 @@
             android:textColor="#FFFFFF"
             android:textSize="16sp"
             android:textStyle="bold" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <Button
+            android:id="@+id/rewrite"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="重写今天"
+            android:textSize="14sp"
+            android:minWidth="0dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="4dp"
+            style="?android:attr/borderlessButtonStyle" />
     </LinearLayout>
 
     <View

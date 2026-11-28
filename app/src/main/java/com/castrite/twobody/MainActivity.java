@@ -66,6 +66,7 @@ public class MainActivity extends Activity {
     private TextView nameView;
     private boolean busy = false;
     private boolean foreground = false;
+    private boolean pendingRewrite = false;
     private static final String CH_PROACTIVE = "proactive";
     private static final int NOTI_PROACTIVE = 9001;
 
@@ -130,6 +131,13 @@ public class MainActivity extends Activity {
 
         // 主动搭话：后台攒着的消息，拉出来显示
         startProactivePoller();
+
+        // 冷启动就带着"重写日记"的请求（比如从日记页点按钮时 Main 已被回收）
+        Intent start = getIntent();
+        if (start != null && start.getBooleanExtra("rewrite_diary", false)) {
+            start.removeExtra("rewrite_diary");
+            pendingRewrite = true;   // 等引擎就绪再执行
+        }
     }
 
     /** 每 30 秒问一次引擎：有没有它自己开口说的话。 */
@@ -174,7 +182,12 @@ public class MainActivity extends Activity {
         startActivity(i);
     }
 
-    /** 用户的名字：写日记时「致：」后面用。设置页可改，默认铸豊。 */
+    /**
+     * 用户的名字：写日记时「致：」后面用，设置页可改。
+     *
+     * 不写死任何默认名字——写死的名字换不了人。没有就返回空，
+     * Python 那边会干脆不写称呼（宁可没有称呼，也不要凭空安一个）。
+     */
     private String readUserName() {
         File f = new File(getFilesDir(), "user_name.txt");
         if (f.exists()) {
@@ -186,7 +199,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
         }
-        return "铸豊";
+        return "";
     }
 
     /**
@@ -261,6 +274,53 @@ public class MainActivity extends Activity {
         diaryNoticeDay = day;
         ui.post(() -> addMessage(new Message(false, text,
                 System.currentTimeMillis(), null), false));
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getBooleanExtra("rewrite_diary", false)) {
+            rewriteDiaryNow();
+        }
+    }
+
+    /** 用户手动要求重写今天的日记（日记页右上角「重写今天」）。 */
+    private void rewriteDiaryNow() {
+        final PyObject eng = engine;
+        if (eng == null) {
+            addMessage(new Message(false, "（引擎还没就绪，等它加载完再点一次）",
+                    System.currentTimeMillis(), null), false);
+            return;
+        }
+        addMessage(new Message(false, "（我在重写今天的日记……）",
+                System.currentTimeMillis(), null), false);
+        new Thread(() -> {
+            try {
+                PyObject r = eng.callAttr("write_diary", readUserName(), true);
+                if ("True".equals(String.valueOf(r.callAttr("get", "ok")))) {
+                    ui.post(() -> addMessage(new Message(false,
+                            "（今天的日记重写好了）",
+                            System.currentTimeMillis(), null), false));
+                    return;
+                }
+                String why;
+                try {
+                    why = String.valueOf(r.callAttr("get", "reason"));
+                } catch (Throwable ignored) {
+                    why = "未知原因";
+                }
+                final String w = why;
+                ui.post(() -> addMessage(new Message(false,
+                        "（重写没做成：" + w + "）",
+                        System.currentTimeMillis(), null), false));
+            } catch (Throwable e) {
+                final String msg = describe(e);
+                ui.post(() -> addMessage(new Message(false,
+                        "（重写没做成：" + msg + "）",
+                        System.currentTimeMillis(), null), false));
+            }
+        }).start();
     }
 
     @Override
@@ -377,6 +437,10 @@ public class MainActivity extends Activity {
                                 System.currentTimeMillis(), null), false);
                         // 引擎刚就绪，如果已经过了 21 点、今天还没写，马上补——别等下一次轮询
                         new Thread(this::maybeWriteDiary).start();
+                        if (pendingRewrite) {
+                            pendingRewrite = false;
+                            rewriteDiaryNow();
+                        }
                     }
                 });
             } catch (Throwable e) {
