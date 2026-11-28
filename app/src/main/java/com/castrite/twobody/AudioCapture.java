@@ -252,6 +252,7 @@ public class AudioCapture {
     private void streamLoop() {
         short[] buf = new short[1600];                  // 100ms
         ByteArrayOutputStream seg = new ByteArrayOutputStream();
+        ByteArrayOutputStream pre = new ByteArrayOutputStream();
         int voicedBlocks = 0;
         int silentBlocks = 0;
         int segBlocks = 0;
@@ -294,12 +295,19 @@ public class AudioCapture {
                     if (voicedBlocks >= 2) {            // 0.2s 有声：开一段
                         active = true;
                         seg.reset();
+                        // 预缓冲：把触发前那几块也带上，别把首字切掉（Vosk 对开头很敏感）
+                        short[] preS = toShorts(pre.toByteArray());
+                        if (preS.length > 0) {
+                            writeShorts(seg, preS, preS.length);
+                        }
                         writeShorts(seg, buf, n);
                         segBlocks = 1;
                         silentBlocks = 0;
+                        pre.reset();
                     }
                 } else {
                     voicedBlocks = 0;
+                    writePre(pre, buf, n);
                 }
                 continue;
             }
@@ -340,6 +348,17 @@ public class AudioCapture {
             int v = data[i];
             out.write(v & 0xFF);
             out.write((v >> 8) & 0xFF);
+        }
+    }
+
+    /** 只保留最近约 0.3 秒（3 块）作为下一段的预缓冲。 */
+    private static void writePre(ByteArrayOutputStream pre, short[] data, int n) {
+        writeShorts(pre, data, n);
+        byte[] all = pre.toByteArray();
+        int keep = 3200 * 3;
+        if (all.length > keep) {
+            pre.reset();
+            pre.write(all, all.length - keep, keep);
         }
     }
 

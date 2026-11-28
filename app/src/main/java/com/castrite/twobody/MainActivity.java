@@ -95,6 +95,8 @@ public class MainActivity extends Activity {
     private final Object callLock = new Object();
     private VoskAsr.Stream callStream;
     private long lastPartialAt = 0;
+    /** 它正在出声（TTS 播放中）：这期间不接收音频，也不让识别跑。 */
+    private volatile boolean agentSpeaking = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -383,6 +385,9 @@ public class MainActivity extends Activity {
                     addMessage(new Message(false, reply, System.currentTimeMillis(), e), true);
                     if ((voiceEnabled || voiceCall) && ttsReady) {
                         tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "speak");
+                    } else if (voiceCall && !ttsReady) {
+                        addMessage(new Message(false, "（TTS 没就绪，念不出来）",
+                                System.currentTimeMillis(), null), false);
                     }
                 });
             } catch (Throwable e) {
@@ -964,25 +969,19 @@ public class MainActivity extends Activity {
             tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                 @Override
                 public void onStart(String utteranceId) {
+                    // 它开始出声：回合制——这期间不接收音频（麦克风不关，只丢数据）
+                    agentSpeaking = true;
                 }
 
                 @Override
                 public void onError(String utteranceId) {
-                    ui.post(() -> {
-                        if (callMode) {
-                            startListening();
-                        }
-                    });
+                    agentSpeaking = false;
                 }
 
                 @Override
                 public void onDone(String utteranceId) {
-                    // 说完一句，接着听——像打电话那样
-                    ui.post(() -> {
-                        if (callMode) {
-                            startListening();
-                        }
-                    });
+                    // 说完一句：恢复接收
+                    agentSpeaking = false;
                 }
             });
         });
@@ -1032,27 +1031,8 @@ public class MainActivity extends Activity {
         if (audio == null) {
             audio = new AudioCapture(this);
         }
-        // 流式识别：每 100ms 喂一块，段内实时出临时文字（显示在状态栏）
-        audio.setBlockListener((pcm, active) -> {
-            if (!voiceCall || !active) {
-                return;
-            }
-            synchronized (callLock) {
-                if (callStream == null && asr != null && asr.isReady()) {
-                    callStream = asr.newStream();
-                }
-                if (callStream != null) {
-                    String partial = callStream.feed(pcm);
-                    long now = System.currentTimeMillis();
-                    if (partial != null && !partial.isEmpty() && now - lastPartialAt > 600) {
-                        lastPartialAt = now;
-                        final String p = partial.length() > 10
-                                ? partial.substring(partial.length() - 10) : partial;
-                        ui.post(() -> setStatus("听：" + p));
-                    }
-                }
-            }
-        });
+        // 流式先关：整段识别比逐块稳（Vosk 流式在小模型上容易把字切碎）
+        audio.setBlockListener(null);
         boolean ok = audio.startStreaming(this::onCallUtterance);
         if (!ok) {
             addMessage(new Message(false, "（麦克风打不开）",
@@ -1082,25 +1062,37 @@ public class MainActivity extends Activity {
         setStatus("空闲");
     }
 
-    /** 通话里说完一句：收流式结果（词级时间戳），再走听觉链路。没识别到人话就忽略。 */
+    /**
+     * 通话里说完一句：整段识别 + 逐词标签 → 听觉链路。
+     *
+     * 回合制：它正在出声（agentSpeaking）时，这一段直接丢弃——麦克风不关，只丢数据。
+     * 没识别到人话就给一句提示，别装死。
+     */
     private void onCallUtterance(short[] pcm) {
-        if (!voiceCall) {
+        if (!voiceCall || agentSpeaking) {
             return;
         }
         new Thread(() -> {
-            List<VoskAsr.Word> words = null;
-            synchronized (callLock) {
-                if (callStream != null) {
-                    words = callStream.finish();
-                    callStream = null;
+            if (asr == null) {
+                asr = new VoskAsr(MainActivity.this);
+            }
+            if (!asr.isReady() && asr.modelFilesExist()) {
+                asr.loadModel();
+            }
+            for (int i = 0; i < 20 && !asr.isReady(); i++) {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    break;
                 }
             }
-            if ((words == null || words.isEmpty()) && asr != null && asr.isReady()) {
-                words = asr.recognize(pcm);   // 兜底：流式没结果再整段识别
-            }
+            List<VoskAsr.Word> words = asr.isReady() ? asr.recognize(pcm) : null;
             final String text = joinWords(words);
             if (text == null) {
-                return;   // 咳嗽/杂音，别刷屏
+                ui.post(() -> addMessage(new Message(false,
+                        "（这句没听清，再说一遍？）",
+                        System.currentTimeMillis(), null), false));
+                return;
             }
             final String perWord = audio.describeWithWords(words, pcm);
             ui.post(() -> addMessage(new Message(true, text,
