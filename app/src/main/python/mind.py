@@ -250,6 +250,14 @@ TODAY_MEMORY_TOOL = {
 }
 
 
+def _now_line():
+    """现在几点。每次拼提示词现取——App 可能挂在后台一整天，缓存的时间会变成谎话。"""
+    from datetime import datetime
+    now = datetime.now()
+    weekday = "一二三四五六日"[now.weekday()]
+    return "现在是 %s（星期%s）。" % (now.strftime("%Y/%m/%d %H:%M"), weekday)
+
+
 def split_blocks(text, max_chars=500):
     """按段落切块，送索引用。"""
     blocks = []
@@ -292,7 +300,7 @@ class Mind:
     def _system_prompt(self, user_input):
         """被动注入模式：把检索到的记忆拼进来。"""
         mem_block = self.memory.render_context(user_input, self.cfg["memory"])
-        parts = [self.persona.strip(), _who_block(self.user_name), _OUTPUT_RULES]
+        parts = [self.persona.strip(), _now_line(), _who_block(self.user_name), _OUTPUT_RULES]
         if mem_block:
             parts.append(
                 "## 我的记忆\n\n" + mem_block +
@@ -308,7 +316,7 @@ class Mind:
         affect 是情感模型判出来的切分式情绪分布——**它自己的**情绪，不是用户的。
         放进系统提示，它才会带着这个心情说话；不放进，判了也白判。
         """
-        parts = [self.persona.strip(), _who_block(self.user_name), _TOOL_RULES]
+        parts = [self.persona.strip(), _now_line(), _who_block(self.user_name), _TOOL_RULES]
         if affect:
             parts.append(
                 "## 我此刻的心情\n\n" + affect +
@@ -332,7 +340,7 @@ class Mind:
 
         名字一律由调用方传进来（运行时数据），这里不写死任何具体的人。
         """
-        parts = [self.persona.strip()]
+        parts = [self.persona.strip(), _now_line()]
         rules = [
             "## 我在写今天的日记",
             "",
@@ -436,6 +444,8 @@ class Mind:
         if not (draft or "").strip():
             return draft
         lines = [
+            _now_line(),
+            "",
             "这是我自己刚刚写好的日记草稿：",
             "",
             draft.strip(),

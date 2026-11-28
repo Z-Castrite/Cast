@@ -407,10 +407,11 @@ class Engine:
         if polished and polished.strip():
             text = polished.strip()
 
-        # 4) 情绪模型判断情绪（写完这篇是什么心情）
+        # 4) 情绪模型判断情绪（写完这篇是什么心情）——把手机上的时间也给它
         aff = {}
         try:
-            aff = affectmod.judge(self.cfg["api"], self.cfg, text, scene="diary")
+            aff = affectmod.judge(self.cfg["api"], self.cfg, text,
+                                  scene="diary", now=now)
         except Exception:
             aff = {}
         affect_line = affectmod.format_affect(aff)

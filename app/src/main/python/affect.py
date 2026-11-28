@@ -148,19 +148,34 @@ def format_affect(aff, top=None):
     return emo + (f"（{note}）" if note else "")
 
 
-def judge(api, cfg, text, scene="heard"):
+def _clock_line(now):
+    """手机系统时间的一句话。情绪和钟点有关，判的时候得知道现在几点。"""
+    weekday = "一二三四五六日"[now.weekday()]
+    return "现在手机上的时间是：%s（星期%s）。" % (
+        now.strftime("%Y/%m/%d %H:%M"), weekday)
+
+
+def judge(api, cfg, text, scene="heard", now=None):
     """判一次情绪。返回 {"emotions": {...}, "note": "..."}。
 
     失败、没配置、空文本 —— 一律返回空分布，绝不抛异常。
     情绪判断是锦上添花，不能因为它挂掉就拖住主意识。
+
+    now：手机系统时间（datetime）。不传就现取——
+    半夜三点和下午三点，同一句话判出来的情绪不该一样。
     """
     empty = {"emotions": {}, "note": ""}
     text = (text or "").strip()
     if not text or not cfg.get("affect_enabled"):
         return empty
 
+    if now is None:
+        from datetime import datetime
+        now = datetime.now()
+
     system = _SYSTEM.format(words="、".join(BASE_EMOTIONS))
-    prompt = _SCENES.get(scene, _SCENES["heard"]) + "\n\n" + text[:2000]
+    prompt = (_SCENES.get(scene, _SCENES["heard"]) + "\n\n"
+              + _clock_line(now) + "\n\n" + text[:2000])
 
     try:
         out = llm.chat(
