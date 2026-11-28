@@ -85,6 +85,8 @@ public class MainActivity extends Activity {
     private boolean cameraResident = true;      // 设置：常驻 or 只看一眼
     private int cameraFacing = CameraCharacteristics.LENS_FACING_FRONT;
     private boolean cameraWasOn = false;        // 切后台前是否开着，回前台重开
+    private volatile boolean watchRunning = false;
+    private Thread watchThread;
     private boolean callMode = false;
 
     @Override
@@ -133,7 +135,13 @@ public class MainActivity extends Activity {
         findViewById(R.id.recall).setOnClickListener(v -> openRecall());
         callBtn.setOnClickListener(v -> toggleCall());
         findViewById(R.id.diary).setOnClickListener(v -> openDiary());
-        findViewById(R.id.camera).setOnClickListener(v -> toggleCamera());
+        Button camBtn = findViewById(R.id.camera);
+        camBtn.setOnClickListener(v -> toggleCamera());
+        // 长按 📷：随时切前后摄（不用进设置页）
+        camBtn.setOnLongClickListener(v -> {
+            switchCameraFacing();
+            return true;
+        });
 
         startKeepAlive();
 
@@ -195,7 +203,7 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------ 耳朵
 
-    /** 麦克风按钮：录 4 秒，本地 DSP 出观测卡，交给主意识。 */
+    /** 麦克风按钮：点一下开始录（最长 60 秒），再点一下结束。 */
     private void startListen() {
         if (audio == null) {
             audio = new AudioCapture(this);
@@ -204,24 +212,31 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             return;
         }
-        addMessage(new Message(false, "（我在听…）",
+        if (audio.isRecording()) {
+            final String obs = audio.stopAndDescribe();
+            setStatus("空闲");
+            if (obs == null) {
+                addMessage(new Message(false, "（没录到声音）",
+                        System.currentTimeMillis(), null), false);
+                return;
+            }
+            // 观测卡不是「用户说的话」——它是我自己听到的内部信息，放左侧、不占用户气泡
+            addMessage(new Message(false, obs, System.currentTimeMillis(), null), false);
+            sendObservation(obs);
+            return;
+        }
+        boolean ok = audio.start();
+        if (!ok) {
+            addMessage(new Message(false, "（麦克风打不开）",
+                    System.currentTimeMillis(), null), false);
+            return;
+        }
+        setStatus("录音中");
+        addMessage(new Message(false, "（听着…再点 🎤 结束，最长 60 秒）",
                 System.currentTimeMillis(), null), false);
-        final AudioCapture a = audio;
-        new Thread(() -> {
-            final String obs = a.recordAndDescribe(4);
-            ui.post(() -> {
-                if (obs == null) {
-                    addMessage(new Message(false, "（没听到声音）",
-                            System.currentTimeMillis(), null), false);
-                    return;
-                }
-                addMessage(new Message(true, obs, System.currentTimeMillis(), null), false);
-                sendObservation(obs);
-            });
-        }).start();
     }
 
-    /** 把「听到的形状」作为一条输入交给主意识（speaker=听觉），走正常回复流程。 */
+    /** 把「听到的形状」交给主意识：先过情绪模型（heard_voice 场景），再走回复。 */
     private void sendObservation(String obs) {
         final PyObject eng = engine;
         if (eng == null) {
@@ -232,7 +247,8 @@ public class MainActivity extends Activity {
         busy = true;
         new Thread(() -> {
             try {
-                PyObject r = eng.callAttr("turn", obs, (Object) null, "听觉");
+                // 第 4 个参数：这一轮是「听到一段声音」，不是「读到一句话」
+                PyObject r = eng.callAttr("turn", obs, (Object) null, "听觉", "heard_voice");
                 String reply = r.callAttr("get", "reply").toString();
                 String err = r.callAttr("get", "error").toString();
                 String emo = r.callAttr("get", "emotions_text").toString();
@@ -463,6 +479,9 @@ public class MainActivity extends Activity {
             if (cam != null && cameraResident) {
                 boolean ok = cam.openResident();
                 setCameraUi(ok);
+                if (ok) {
+                    startWatching();
+                }
             }
         }
         // 从设置页改名回来，顶栏要跟上
@@ -488,6 +507,7 @@ public class MainActivity extends Activity {
             cam.close();
             setCameraUi(false);
         }
+        stopWatching();
     }
 
     @Override
@@ -871,6 +891,14 @@ public class MainActivity extends Activity {
             stopCall();
             return;
         }
+        // 通话模式依赖系统语音识别（SpeechRecognizer）。国行 ColorOS 没有这个服务，
+        // 点下去只会挂一个永远收不到结果的监听——所以直接说清楚，别装死。
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            addMessage(new Message(false,
+                    "（通话要系统语音识别，这台机器上没有。先点 🎤 录音，我能听出语气）",
+                    System.currentTimeMillis(), null), false);
+            return;
+        }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
@@ -1003,6 +1031,7 @@ public class MainActivity extends Activity {
         if (cam.isResident()) {
             cam.close();
             setCameraUi(false);
+            stopWatching();
             addMessage(new Message(false, "（摄像头关了）",
                     System.currentTimeMillis(), null), false);
             return;
@@ -1024,6 +1053,102 @@ public class MainActivity extends Activity {
         setCameraUi(ok);
         addMessage(new Message(false, ok ? "（摄像头开着，我在看）" : "（摄像头打不开）",
                 System.currentTimeMillis(), null), false);
+        if (ok) {
+            startWatching();
+        }
+    }
+
+    /** 长按 📷：随时切前后摄，常驻时立刻重开一路，并写回 config。 */
+    private void switchCameraFacing() {
+        CameraCapture cam = camera;
+        if (cam == null) {
+            return;
+        }
+        boolean toFront = cam.getFacing() != CameraCharacteristics.LENS_FACING_FRONT;
+        cameraFacing = toFront
+                ? CameraCharacteristics.LENS_FACING_FRONT
+                : CameraCharacteristics.LENS_FACING_BACK;
+        cam.setFacing(cameraFacing);
+        writeCameraFacing(toFront ? "front" : "back");
+        if (cam.isResident()) {
+            cam.close();
+            boolean ok = cam.openResident();
+            setCameraUi(ok);
+        }
+        addMessage(new Message(false, toFront ? "（切到前置）" : "（切到后置）",
+                System.currentTimeMillis(), null), false);
+    }
+
+    private void writeCameraFacing(String facing) {
+        try {
+            File f = new File(agentDir(currentAgentId), "config.json");
+            if (!f.exists()) {
+                return;
+            }
+            String raw = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
+            if (raw.startsWith("\uFEFF")) {
+                raw = raw.substring(1);
+            }
+            JSONObject o = new JSONObject(raw.trim());
+            JSONObject c = o.optJSONObject("camera");
+            if (c == null) {
+                c = new JSONObject();
+                o.put("camera", c);
+            }
+            c.put("facing", facing);
+            java.nio.file.Files.write(f.toPath(), o.toString(2).getBytes("UTF-8"));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 常驻时让它隔一会儿自己看一眼：看见了就开口。90 秒一次，太频繁会烧 token。 */
+    private void startWatching() {
+        if (watchRunning) {
+            return;
+        }
+        watchRunning = true;
+        watchThread = new Thread(() -> {
+            while (watchRunning) {
+                try {
+                    Thread.sleep(90_000L);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (!watchRunning) {
+                    return;
+                }
+                final PyObject eng = engine;
+                if (eng == null) {
+                    continue;
+                }
+                try {
+                    PyObject r = eng.callAttr("watch_once");
+                    String reply = r.callAttr("get", "reply").toString();
+                    String err = r.callAttr("get", "error").toString();
+                    boolean failed = err != null && !err.isEmpty() && !err.equals("None");
+                    if (!failed && reply != null && !reply.trim().isEmpty()) {
+                        final String text = reply;
+                        ui.post(() -> {
+                            addMessage(new Message(false, text,
+                                    System.currentTimeMillis(), null), true);
+                            if (voiceEnabled && ttsReady) {
+                                tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "speak");
+                            }
+                        });
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "twobody-watch");
+        watchThread.start();
+    }
+
+    private void stopWatching() {
+        watchRunning = false;
+        if (watchThread != null) {
+            watchThread.interrupt();
+            watchThread = null;
+        }
     }
 
     private void setCameraUi(boolean on) {

@@ -250,6 +250,29 @@ TODAY_MEMORY_TOOL = {
 }
 
 
+CAMERA_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "switch_camera",
+        "description": (
+            "切换摄像头：前置（看人）/后置（看环境）。"
+            "想换个角度看、或者对方让我换边的时候用。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "facing": {
+                    "type": "string",
+                    "enum": ["front", "back"],
+                    "description": "front=前置摄像头，back=后置摄像头",
+                }
+            },
+            "required": ["facing"],
+        },
+    },
+}
+
+
 def _now_line():
     """现在几点。每次拼提示词现取——App 可能挂在后台一整天，缓存的时间会变成谎话。"""
     from datetime import datetime
@@ -483,11 +506,12 @@ class Mind:
 
     # ---------------------------------------------------------------- 入口
 
-    def speak(self, user_input, on_block, recall_fn=None, look_fn=None, turn_fn=None, listen_fn=None, sense=None, affect=""):
+    def speak(self, user_input, on_block, recall_fn=None, look_fn=None, turn_fn=None, listen_fn=None, switch_fn=None, sense=None, affect=""):
         """统一入口。有 recall_fn 就走工具模式，否则走被动注入流式。"""
         if recall_fn is not None:
             answer = self._speak_with_tools(user_input, on_block, recall_fn,
                                             look_fn=look_fn, turn_fn=turn_fn, listen_fn=listen_fn,
+                                            switch_fn=switch_fn,
                                             sense=sense, affect=affect)
             yield answer
             return
@@ -570,7 +594,8 @@ class Mind:
     # ---------------------------------------------------------------- 主动检索模式
 
     def _speak_with_tools(self, user_input, on_block, recall_fn, look_fn=None,
-                          turn_fn=None, listen_fn=None, sense=None, affect="",
+                          turn_fn=None, listen_fn=None, switch_fn=None,
+                          sense=None, affect="",
                           max_rounds=4):
         self.last_recalls = []
         self.last_looks = []
@@ -583,7 +608,8 @@ class Mind:
 
         tools = ([MEMORY_TOOL] + ([LOOK_TOOL] if look_fn else [])
                  + ([TURN_TOOL] if turn_fn else [])
-                 + ([LISTEN_TOOL] if listen_fn else []))
+                 + ([LISTEN_TOOL] if listen_fn else [])
+                 + ([CAMERA_TOOL] if switch_fn else []))
 
         answer = ""
         for _ in range(max_rounds):
@@ -635,6 +661,9 @@ class Mind:
                     direction = (args.get("direction") or "中").strip()
                     result = turn_fn(direction)
                     self.last_turns.append((direction, str(result)[:60]))
+                elif name == "switch_camera" and switch_fn is not None:
+                    facing = (args.get("facing") or "front").strip()
+                    result = str(switch_fn(facing))
                 else:
                     result = f"（没有这个工具：{name}）"
 

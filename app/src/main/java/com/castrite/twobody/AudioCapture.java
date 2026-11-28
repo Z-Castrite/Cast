@@ -7,18 +7,23 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 
+import java.io.ByteArrayOutputStream;
+
 /**
  * 耳朵的第一层：自己录音 + 本地 DSP 观测。
  *
- * 不依赖任何系统识别服务（SpeechRecognizer 在国行 ColorOS 上没有），
- * 也不依赖云。它只做一件事：把这段声音的"形状"量出来——
- * 音高轮廓、音量起伏、停顿、气声比例——说成人话交给主意识。
+ * 不依赖任何系统识别服务（SpeechRecognizer 在国行 ColorOS 上没有），也不依赖云。
+ * 它只做一件事：把这段声音的"形状"量出来——音高轮廓、音量起伏、停顿、气声比例
+ * ——说成人话交给主意识。
  *
  * **它不给情绪结论。** 不说"他在生气"，只说"这句比前一句低、快、停顿长"。
  * 判断归主意识，测量归这里。
  *
- * 第二层（离线 ASR，sherpa-onnx）留给下一步：那需要 native 库 + 模型，
- * 这一层先把"听出语气"跑通。
+ * 用法（像微信语音条那样点一下开始、再点一下结束）：
+ *
+ *     audio.start();          // 开始录，最长 60 秒自动停
+ *     ...                   // 用户点结束
+ *     audio.stopAndDescribe(); // 返回观测卡文字
  */
 public class AudioCapture {
 
@@ -27,8 +32,14 @@ public class AudioCapture {
     private static final double VOICE_RMS = 0.012; // 低于这个当静音
     private static final int MIN_F0 = 60;          // Hz
     private static final int MAX_F0 = 400;         // Hz
+    /** 单次录音上限：60 秒（微信语音条的长度）。 */
+    public static final int MAX_SECONDS = 60;
 
     private final Context ctx;
+    private volatile boolean recording;
+    private AudioRecord rec;
+    private Thread reader;
+    private final ByteArrayOutputStream pcm = new ByteArrayOutputStream();
 
     public AudioCapture(Context ctx) {
         this.ctx = ctx;
@@ -39,52 +50,102 @@ public class AudioCapture {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
-    /** 录 seconds 秒，返回观测卡文字；录不到返回 null。 */
-    public String recordAndDescribe(int seconds) {
+    public boolean isRecording() {
+        return recording;
+    }
+
+    /** 开始录。返回 false = 没权限 / 打不开。 */
+    public synchronized boolean start() {
+        if (recording) {
+            return true;
+        }
         if (!hasPermission()) {
-            return null;
+            return false;
         }
         int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBuf <= 0) {
             minBuf = SAMPLE_RATE;
         }
-        AudioRecord rec = null;
-        short[] data = new short[SAMPLE_RATE * seconds];
-        int read = 0;
         try {
             rec = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                     Math.max(minBuf * 2, SAMPLE_RATE));
             if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
-                return "（麦克风打不开）";
+                rec.release();
+                rec = null;
+                return false;
             }
+            pcm.reset();
+            recording = true;
             rec.startRecording();
-            while (read < data.length) {
-                int n = rec.read(data, read, data.length - read);
-                if (n <= 0) {
-                    break;
+            final AudioRecord r = rec;
+            reader = new Thread(() -> {
+                short[] buf = new short[1600];      // 100ms
+                long maxSamples = (long) SAMPLE_RATE * MAX_SECONDS;
+                long total = 0;
+                while (recording && total < maxSamples) {
+                    int n = r.read(buf, 0, buf.length);
+                    if (n <= 0) {
+                        break;
+                    }
+                    for (int i = 0; i < n; i++) {
+                        int v = buf[i];
+                        pcm.write(v & 0xFF);          // 小端：低字节在前
+                        pcm.write((v >> 8) & 0xFF);
+                    }
+                    total += n;
                 }
-                read += n;
-            }
+                recording = false;                    // 到 60 秒自动停
+            }, "twobody-ear");
+            reader.start();
+            return true;
         } catch (Exception e) {
-            return "（录音失败：" + e.getClass().getSimpleName() + "）";
-        } finally {
-            if (rec != null) {
-                try {
-                    rec.stop();
-                } catch (Exception ignored) {
-                }
-                try {
+            try {
+                if (rec != null) {
                     rec.release();
-                } catch (Exception ignored) {
                 }
+            } catch (Exception ignored) {
             }
+            rec = null;
+            recording = false;
+            return false;
         }
-        if (read < FRAME * 10) {
-            return "（没录到声音）";
+    }
+
+    /** 停止并分析。返回观测卡；没录到返回 null。 */
+    public synchronized String stopAndDescribe() {
+        recording = false;
+        try {
+            if (rec != null) {
+                rec.stop();
+            }
+        } catch (Exception ignored) {
         }
-        return describe(data, read);
+        try {
+            if (rec != null) {
+                rec.release();
+            }
+        } catch (Exception ignored) {
+        }
+        rec = null;
+        try {
+            if (reader != null) {
+                reader.join(800);
+            }
+        } catch (InterruptedException ignored) {
+        }
+        reader = null;
+
+        byte[] bytes = pcm.toByteArray();
+        if (bytes.length < FRAME * 10 * 2) {
+            return null;
+        }
+        short[] data = new short[bytes.length / 2];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (short) ((bytes[2 * i] & 0xFF) | ((bytes[2 * i + 1] & 0xFF) << 8));
+        }
+        return describe(data, data.length);
     }
 
     /** 把 PCM 变成一段描述。只描述形状，不下结论。 */
@@ -138,7 +199,6 @@ public class AudioCapture {
         }
         rmsStd = Math.sqrt(rmsStd / voicedFrames);
 
-        // F0 统计
         double f0Sum = 0;
         int f0Count = 0;
         for (double f : f0Arr) {
@@ -149,7 +209,6 @@ public class AudioCapture {
         }
         double f0Mean = f0Count > 0 ? f0Sum / f0Count : 0;
 
-        // 前后段 F0 对比：说话过程中是升还是降
         double frontSum = 0, backSum = 0;
         int frontN = 0, backN = 0;
         for (int i = 0; i < frames; i++) {
@@ -167,7 +226,6 @@ public class AudioCapture {
         double frontF0 = frontN > 0 ? frontSum / frontN : 0;
         double backF0 = backN > 0 ? backSum / backN : 0;
 
-        // 停顿：连续静音 >= 0.3 秒
         int pauses = 0;
         double longestPause = 0;
         int run = 0;

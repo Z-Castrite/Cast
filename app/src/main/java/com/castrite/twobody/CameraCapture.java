@@ -74,6 +74,15 @@ public class CameraCapture {
         this.facing = facing;
     }
 
+    /** Python 侧用字符串开口子：front / back。 */
+    public synchronized void setFacingByName(String name) {
+        if ("back".equalsIgnoreCase(name)) {
+            this.facing = CameraCharacteristics.LENS_FACING_BACK;
+        } else {
+            this.facing = CameraCharacteristics.LENS_FACING_FRONT;
+        }
+    }
+
     public synchronized int getFacing() {
         return facing;
     }

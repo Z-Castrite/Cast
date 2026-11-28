@@ -152,7 +152,12 @@ class Engine:
 
     # ---------------------------------------------------------------- 一轮对话
 
-    def turn(self, text, image_bytes=None, speaker="用户"):
+    def turn(self, text, image_bytes=None, speaker="用户", heard_scene="heard"):
+        """一轮对话。
+
+        heard_scene 决定"我听到这句之后是什么心情"用哪个场景判：
+        普通输入用 heard；听觉观测卡用 heard_voice（它本来就是"听到一段声音"）。
+        """
         if not self._started:
             return {"reply": "", "emotions": {}, "error": "engine 没启动"}
         text = (text or "").strip()
@@ -181,7 +186,7 @@ class Engine:
             return {"reply": "", "emotions": {}, "error": "看不到，也没听到"}
 
         # 收到消息先判一次情绪，带着这个心情去读
-        heard = affectmod.judge(self.cfg["api"], self.cfg, text, scene="heard")
+        heard = affectmod.judge(self.cfg["api"], self.cfg, text, scene=heard_scene)
         affect_line = affectmod.format_affect(heard)
 
         # 输入也切块进索引：用户说的东西不该只活在 raw 里。
@@ -195,6 +200,7 @@ class Engine:
             for piece in self.mind.speak(
                     text, self._on_block, self.recall,
                     look_fn=self._look_fn,
+                    switch_fn=self.switch_camera,
                     affect=affect_line):
                 draft += piece
         except Exception as e:
@@ -253,6 +259,34 @@ class Engine:
             "note": emo.get("note") or "",
             "error": "",
         }
+
+    def watch_once(self, question="我看到了什么？"):
+        """常驻时主动看一眼：看见什么 → 交给主意识说一句。
+
+        这是「它一直在看，所以会自己开口」的入口。由 App 常驻时定时调用。
+        看一眼失败就沉默（不刷屏）。
+        """
+        r = self.look(question)
+        if r.get("error"):
+            return {"reply": "", "error": r["error"]}
+        desc = (r.get("desc") or "").strip()
+        if not desc:
+            return {"reply": "", "error": "看不到"}
+        return self.turn("（我刚看了一眼：" + desc + "）", None, "视觉")
+
+    def switch_camera(self, facing="front"):
+        """切换前/后摄像头。常驻时关掉重开一路（不在后台偷偷换）。"""
+        cam = getattr(self, "_camera", None)
+        if cam is None:
+            return {"ok": False, "reason": "没有相机"}
+        try:
+            cam.setFacingByName(facing)
+            if cam.isResident():
+                cam.close()
+                cam.openResident()
+            return {"ok": True, "facing": facing}
+        except Exception as e:
+            return {"ok": False, "reason": str(e)}
 
     def _look_fn(self, question="我看到了什么？"):
         """给主意识当工具用：返回文字（画面 + 看到它的心情）。"""
