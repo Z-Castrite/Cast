@@ -29,6 +29,8 @@ import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -67,6 +69,7 @@ public class MainActivity extends Activity {
     private boolean busy = false;
     private boolean foreground = false;
     private boolean pendingRewrite = false;
+    private boolean voiceEnabled = false;
     private static final String CH_PROACTIVE = "proactive";
     private static final int NOTI_PROACTIVE = 9001;
 
@@ -90,6 +93,7 @@ public class MainActivity extends Activity {
         nameView = findViewById(R.id.name);
 
         adapter = new MessageAdapter(this);
+        adapter.setOnSpeakListener(this::speakAloud);
         list.setAdapter(adapter);
 
         // 第一次启动：把打包进来的两套记忆导出来（陈长生 / 烬衫）
@@ -106,6 +110,7 @@ public class MainActivity extends Activity {
 
         db = new ChatDb(this);
         loadHistory(currentAgentId);
+        readVoiceEnabled();
         startEngine(currentAgentId);
 
         initTts();
@@ -200,6 +205,44 @@ public class MainActivity extends Activity {
             }
         }
         return "";
+    }
+
+    /**
+     * 语音朗读开关：读当前智能体 config.json 的 voice.enabled。
+     * 设置页改完回来 onResume 会重读，不用重启 App。
+     */
+    private void readVoiceEnabled() {
+        try {
+            File f = new File(agentDir(currentAgentId), "config.json");
+            if (!f.exists()) {
+                voiceEnabled = false;
+                return;
+            }
+            String raw = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
+            JSONObject o = new JSONObject(raw);
+            JSONObject v = o.optJSONObject("voice");
+            voiceEnabled = v != null && v.optBoolean("enabled", false);
+        } catch (Throwable ignored) {
+            voiceEnabled = false;
+        }
+    }
+
+    /** 念一段话：长按气泡（单条）和自动朗读都走这里。 */
+    private void speakAloud(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return;
+        }
+        if (!ttsReady) {
+            addMessage(new Message(false, "（语音没就绪：TTS 初始化失败，见启动时的提示）",
+                    System.currentTimeMillis(), null), false);
+            return;
+        }
+        try {
+            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "speak");
+        } catch (Throwable e) {
+            addMessage(new Message(false, "（念不出来：" + describe(e) + "）",
+                    System.currentTimeMillis(), null), false);
+        }
     }
 
     /**
@@ -327,6 +370,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         foreground = true;
+        readVoiceEnabled();
         // 从设置页改名回来，顶栏要跟上
         if (agentDb != null && nameView != null) {
             Agent a = agentDb.get(currentAgentId);
@@ -482,6 +526,7 @@ public class MainActivity extends Activity {
 
     private void switchAgent(long id) {
         currentAgentId = id;
+        readVoiceEnabled();
         agentDb.touch(id);
         Agent a = agentDb.get(id);
         nameView.setText(a == null ? "烬衫" : a.name);
@@ -1016,7 +1061,7 @@ public class MainActivity extends Activity {
                             ? null : emo;
                     addMessage(new Message(false, reply,
                             System.currentTimeMillis(), e), true);
-                    if (callMode && ttsReady) {
+                    if ((callMode || voiceEnabled) && ttsReady) {
                         tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "reply");
                     }
                 }

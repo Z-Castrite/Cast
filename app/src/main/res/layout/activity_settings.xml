@@ -115,6 +115,15 @@
             android:textColor="#FFFFFF"
             android:textSize="14sp" />
 
+        <Switch
+            android:id="@+id/voice_switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="语音朗读（它说的话念出来；长按气泡可单条念）"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+
         <Button
             android:id="@+id/update"
             android:layout_width="match_parent"

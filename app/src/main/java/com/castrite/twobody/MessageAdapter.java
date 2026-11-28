@@ -23,6 +23,17 @@ public class MessageAdapter extends BaseAdapter {
     private final List<Message> items = new ArrayList<>();
     private String peerName = "";
 
+    /** 长按气泡 → 念这一条。 */
+    public interface OnSpeakListener {
+        void onSpeak(String text);
+    }
+
+    private OnSpeakListener speakListener;
+
+    public void setOnSpeakListener(OnSpeakListener l) {
+        this.speakListener = l;
+    }
+
     public MessageAdapter(Context ctx) {
         this.ctx = ctx;
     }
@@ -82,6 +93,12 @@ public class MessageAdapter extends BaseAdapter {
                 ? TimeFmt.format(m.ts) + " · " + m.sender
                 : TimeFmt.format(m.ts));
         bubble.setText(m.text);
+        bubble.setOnLongClickListener(v -> {
+            if (speakListener != null && m.text != null && !m.text.trim().isEmpty()) {
+                speakListener.onSpeak(m.text);
+            }
+            return true;
+        });
 
         if (m.emotions != null && !m.emotions.isEmpty()) {
             emotions.setVisibility(View.VISIBLE);

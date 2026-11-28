@@ -32,6 +32,7 @@ public class SettingsActivity extends Activity {
     private EditText userInput;
     private Switch hbSwitch;
     private Switch consSwitch;
+    private Switch voiceSwitch;
     private TextView tip;
     private long agentId;
     private File dir;
@@ -54,6 +55,7 @@ public class SettingsActivity extends Activity {
         userInput = findViewById(R.id.user_name);
         hbSwitch = findViewById(R.id.hb_switch);
         consSwitch = findViewById(R.id.cons_switch);
+        voiceSwitch = findViewById(R.id.voice_switch);
         tip = findViewById(R.id.tip);
 
         Agent me = agentDb.get(agentId);
@@ -67,6 +69,8 @@ public class SettingsActivity extends Activity {
             hbSwitch.setChecked(hb == null || hb.optBoolean("enabled", true));
             JSONObject cons = o.optJSONObject("consolidate");
             consSwitch.setChecked(cons == null || cons.optBoolean("enabled", true));
+            JSONObject voice = o.optJSONObject("voice");
+            voiceSwitch.setChecked(voice != null && voice.optBoolean("enabled", false));
         } catch (Exception ignored) {
         }
 
@@ -143,6 +147,13 @@ public class SettingsActivity extends Activity {
                     if (o.optJSONObject("consolidate") != null) {
                         o.getJSONObject("consolidate").put("enabled", consSwitch.isChecked());
                     }
+                    // 语音朗读开关：voice.enabled（App 主界面也读它）
+                    JSONObject voice = o.optJSONObject("voice");
+                    if (voice == null) {
+                        voice = new JSONObject();
+                        o.put("voice", voice);
+                    }
+                    voice.put("enabled", voiceSwitch.isChecked());
                     write(f, o.toString(2));
                 } catch (Exception ignored) {
                 }
