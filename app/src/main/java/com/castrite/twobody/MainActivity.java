@@ -90,6 +90,8 @@ public class MainActivity extends Activity {
     private volatile boolean watchRunning = false;
     private Thread watchThread;
     private boolean callMode = false;
+    /** 常驻语音通话（录音分段 + 离线识别 + 听觉链路）。 */
+    private volatile boolean voiceCall = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -344,7 +346,7 @@ public class MainActivity extends Activity {
                     String e = (emo == null || emo.equals("None") || emo.isEmpty())
                             ? null : emo;
                     addMessage(new Message(false, reply, System.currentTimeMillis(), e), true);
-                    if (voiceEnabled && ttsReady) {
+                    if ((voiceEnabled || voiceCall) && ttsReady) {
                         tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "speak");
                     }
                 });
@@ -589,6 +591,9 @@ public class MainActivity extends Activity {
             setCameraUi(false);
         }
         stopWatching();
+        if (voiceCall) {
+            stopVoiceCall();   // 后台不让一直占麦克风
+        }
     }
 
     @Override
@@ -599,6 +604,9 @@ public class MainActivity extends Activity {
         }
         if (recognizer != null) {
             recognizer.destroy();
+        }
+        if (audio != null) {
+            audio.stopStreaming();
         }
         super.onDestroy();
     }
@@ -967,17 +975,14 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 语音通话（常驻）：开着就一直听，说一句处理一句——
+     * 录音 → 离线识别 → 词级声学标签 → heard_voice 情绪模型 → 主意识 → TTS 朗读。
+     * 再点一次关。
+     */
     private void toggleCall() {
-        if (callMode) {
-            stopCall();
-            return;
-        }
-        // 通话模式依赖系统语音识别（SpeechRecognizer）。国行 ColorOS 没有这个服务，
-        // 点下去只会挂一个永远收不到结果的监听——所以直接说清楚，别装死。
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            addMessage(new Message(false,
-                    "（通话要系统语音识别，这台机器上没有。先点 🎤 录音，我能听出语气）",
-                    System.currentTimeMillis(), null), false);
+        if (voiceCall) {
+            stopVoiceCall();
             return;
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
@@ -985,7 +990,68 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             return;
         }
-        startCall();
+        startVoiceCall();
+    }
+
+    private void startVoiceCall() {
+        if (audio == null) {
+            audio = new AudioCapture(this);
+        }
+        boolean ok = audio.startStreaming(this::onCallUtterance);
+        if (!ok) {
+            addMessage(new Message(false, "（麦克风打不开）",
+                    System.currentTimeMillis(), null), false);
+            return;
+        }
+        voiceCall = true;
+        callBtn.setText("⏹");
+        setStatus("通话中");
+        addMessage(new Message(false, "（通话开着，你直接说；说完一句我回一句，再点 ⏹ 关）",
+                System.currentTimeMillis(), null), false);
+    }
+
+    private void stopVoiceCall() {
+        voiceCall = false;
+        if (audio != null) {
+            audio.stopStreaming();
+        }
+        callBtn.setText("🎧");
+        setStatus("空闲");
+    }
+
+    /** 通话里说完一句：离线识别 + 逐词标签 → 听觉链路。没识别到人话就忽略。 */
+    private void onCallUtterance(short[] pcm) {
+        if (!voiceCall) {
+            return;
+        }
+        new Thread(() -> {
+            List<VoskAsr.Word> words = null;
+            try {
+                if (asr == null) {
+                    asr = new VoskAsr(MainActivity.this);
+                    asr.init();
+                }
+                for (int i = 0; i < 20 && !asr.isReady(); i++) {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                }
+                if (asr.isReady()) {
+                    words = asr.recognize(pcm);
+                }
+            } catch (Throwable ignored) {
+            }
+            final String text = joinWords(words);
+            if (text == null) {
+                return;   // 咳嗽/杂音，别刷屏
+            }
+            final String perWord = audio.describeWithWords(words, pcm);
+            ui.post(() -> addMessage(new Message(true, text,
+                    System.currentTimeMillis(), null), true));
+            sendInternal((perWord == null ? "" : perWord + "\n\n") + "（通话里听到一句）");
+        }).start();
     }
 
     @Override

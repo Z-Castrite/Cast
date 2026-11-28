@@ -44,6 +44,16 @@ public class AudioCapture {
     /** 最近一次录音的 PCM，给 ASR 词级时间戳对齐用。 */
     private volatile short[] lastPcm;
 
+    /** 常驻通话：一段说完就回调整段 PCM。 */
+    public interface UtteranceListener {
+        void onUtterance(short[] pcm);
+    }
+
+    private volatile boolean streaming;
+    private UtteranceListener utteranceListener;
+    private AudioRecord streamRec;
+    private Thread streamThread;
+
     public AudioCapture(Context ctx) {
         this.ctx = ctx;
     }
@@ -157,6 +167,169 @@ public class AudioCapture {
         return lastPcm;
     }
 
+    // ------------------------------------------------------------ 常驻通话
+
+    /**
+     * 常驻听：一直录，按"有声/静音"断句，每说完一句回调一整段 PCM。
+     *
+     * 断句规则（故意简单，先能用）：
+     *   · 连续 0.2 秒有声 → 开一段
+     *   · 段内连续 0.8 秒静音 → 收一段（短于 0.5 秒的丢掉）
+     *   · 单段最长 15 秒，强制收
+     */
+    public synchronized boolean startStreaming(UtteranceListener listener) {
+        if (streaming) {
+            return true;
+        }
+        if (recording || !hasPermission()) {
+            return false;
+        }
+        int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        if (minBuf <= 0) {
+            minBuf = SAMPLE_RATE;
+        }
+        try {
+            streamRec = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                    Math.max(minBuf * 2, SAMPLE_RATE));
+            if (streamRec.getState() != AudioRecord.STATE_INITIALIZED) {
+                streamRec.release();
+                streamRec = null;
+                return false;
+            }
+            utteranceListener = listener;
+            streaming = true;
+            streamRec.startRecording();
+            streamThread = new Thread(this::streamLoop, "twobody-call");
+            streamThread.start();
+            return true;
+        } catch (Exception e) {
+            try {
+                if (streamRec != null) {
+                    streamRec.release();
+                }
+            } catch (Exception ignored) {
+            }
+            streamRec = null;
+            streaming = false;
+            return false;
+        }
+    }
+
+    public synchronized void stopStreaming() {
+        streaming = false;
+        try {
+            if (streamRec != null) {
+                streamRec.stop();
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (streamRec != null) {
+                streamRec.release();
+            }
+        } catch (Exception ignored) {
+        }
+        streamRec = null;
+        utteranceListener = null;
+    }
+
+    public boolean isStreaming() {
+        return streaming;
+    }
+
+    private void streamLoop() {
+        short[] buf = new short[1600];                  // 100ms
+        ByteArrayOutputStream seg = new ByteArrayOutputStream();
+        int voicedBlocks = 0;
+        int silentBlocks = 0;
+        int segBlocks = 0;
+        boolean active = false;
+        AudioRecord r = streamRec;
+        if (r == null) {
+            return;
+        }
+        while (streaming && r == streamRec) {
+            int n;
+            try {
+                n = r.read(buf, 0, buf.length);
+            } catch (Exception e) {
+                break;
+            }
+            if (n <= 0) {
+                break;
+            }
+            double rms = 0;
+            for (int i = 0; i < n; i++) {
+                double v = buf[i] / 32768.0;
+                rms += v * v;
+            }
+            rms = Math.sqrt(rms / Math.max(1, n));
+
+            if (!active) {
+                if (rms > VOICE_RMS) {
+                    voicedBlocks++;
+                    if (voicedBlocks >= 2) {            // 0.2s 有声：开一段
+                        active = true;
+                        seg.reset();
+                        writeShorts(seg, buf, n);
+                        segBlocks = 1;
+                        silentBlocks = 0;
+                    }
+                } else {
+                    voicedBlocks = 0;
+                }
+                continue;
+            }
+
+            writeShorts(seg, buf, n);
+            segBlocks++;
+            if (rms > VOICE_RMS) {
+                silentBlocks = 0;
+            } else {
+                silentBlocks++;
+            }
+
+            boolean tooLong = segBlocks >= 150;         // 15s
+            boolean ended = silentBlocks >= 8;          // 0.8s 静音
+            if (tooLong || ended) {
+                active = false;
+                voicedBlocks = 0;
+                if (segBlocks >= 5) {                   // 短于 0.5 秒的不要
+                    final short[] pcm = toShorts(seg.toByteArray());
+                    final UtteranceListener l = utteranceListener;
+                    if (l != null && pcm.length > SAMPLE_RATE / 4) {
+                        new Thread(() -> l.onUtterance(pcm), "twobody-utt").start();
+                    }
+                }
+                seg.reset();
+                segBlocks = 0;
+                silentBlocks = 0;
+            }
+        }
+        try {
+            r.stop();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void writeShorts(ByteArrayOutputStream out, short[] data, int n) {
+        for (int i = 0; i < n; i++) {
+            int v = data[i];
+            out.write(v & 0xFF);
+            out.write((v >> 8) & 0xFF);
+        }
+    }
+
+    private static short[] toShorts(byte[] bytes) {
+        short[] data = new short[bytes.length / 2];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (short) ((bytes[2 * i] & 0xFF) | ((bytes[2 * i + 1] & 0xFF) << 8));
+        }
+        return data;
+    }
+
     /**
      * 按 ASR 的词级时间戳，给每个词打上"念它时的声音"标签。
      *
@@ -166,7 +339,11 @@ public class AudioCapture {
      * 输出示例：你[高·大] 今天[平·平] 又[高·大·停顿0.4s] 熬夜[低·小·拖长]
      */
     public String describeWithWords(List<VoskAsr.Word> words) {
-        short[] data = lastPcm;
+        return describeWithWords(words, lastPcm);
+    }
+
+    /** 同上，但用指定的一段 PCM（常驻通话里每句话各算各的）。 */
+    public String describeWithWords(List<VoskAsr.Word> words, short[] data) {
         if (data == null || data.length < FRAME || words == null || words.isEmpty()) {
             return null;
         }
