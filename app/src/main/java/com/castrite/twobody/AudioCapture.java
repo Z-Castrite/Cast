@@ -30,7 +30,7 @@ public class AudioCapture {
 
     private static final int SAMPLE_RATE = 16000;
     private static final int FRAME = 320;          // 20ms
-    private static final double VOICE_RMS = 0.012; // 低于这个当静音
+    private static final double VOICE_RMS = 0.008; // 低于这个当静音（手机麦克风增益普遍偏低，别定太高）
     private static final int MIN_F0 = 60;          // Hz
     private static final int MAX_F0 = 400;         // Hz
     /** 单次录音上限：60 秒（微信语音条的长度）。 */
@@ -409,7 +409,7 @@ public class AudioCapture {
                 bestLag = lag;
             }
         }
-        if (best < 0.3 || bestLag == 0) {
+        if (best < 0.25 || bestLag == 0) {
             return 0;
         }
         return SAMPLE_RATE / (double) bestLag;

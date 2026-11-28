@@ -220,35 +220,58 @@ public class MainActivity extends Activity {
         }
         if (audio.isRecording()) {
             final String obs = audio.stopAndDescribe();
-            setStatus("空闲");
-            if (obs == null) {
-                addMessage(new Message(false, "（没录到声音）",
-                        System.currentTimeMillis(), null), false);
-                return;
-            }
+            setStatus("识别中…");
             // 离线识别 + 逐词打声学标签：ASR 给词和起止时间，DSP 给每段声音的样子
             new Thread(() -> {
                 List<VoskAsr.Word> words = null;
+                String asrError = "";
                 try {
                     if (asr == null) {
                         asr = new VoskAsr(MainActivity.this);
                         asr.init();
                     }
+                    // 模型首次解压要几十秒：最多等 25 秒，别让第一次录音白录
+                    for (int i = 0; i < 50 && !asr.isReady(); i++) {
+                        try {
+                            Thread.sleep(500);
+                        } catch (InterruptedException e) {
+                            break;
+                        }
+                    }
                     if (asr.isReady()) {
                         words = asr.recognize(audio.pcm());
+                    } else {
+                        asrError = asr.error();
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable e) {
+                    asrError = String.valueOf(e.getMessage());
                 }
-                String perWord = (words == null || words.isEmpty())
+                final String userText = joinWords(words);
+                final String perWord = (userText == null)
                         ? null : audio.describeWithWords(words);
-                final String labelled = (perWord != null && !perWord.isEmpty())
-                        ? perWord + "\n\n" + obs
-                        : obs;
+                final String internal = (perWord != null && !perWord.isEmpty())
+                        ? perWord + "\n\n" + (obs == null ? "" : obs)
+                        : (obs == null ? "" : obs);
+                final String errText = asrError;
                 ui.post(() -> {
-                    // 观测卡不是「用户说的话」——它是我自己听到的内部信息，放左侧、不占用户气泡
-                    addMessage(new Message(false, labelled,
-                            System.currentTimeMillis(), null), false);
-                    sendObservation(labelled);
+                    setStatus("空闲");
+                    if (userText != null) {
+                        // 识别出来的话是用户说的 → 放用户侧（右侧气泡）
+                        addMessage(new Message(true, userText,
+                                System.currentTimeMillis(), null), true);
+                    } else if (obs == null) {
+                        addMessage(new Message(false, "（没录到声音）",
+                                System.currentTimeMillis(), null), false);
+                        return;
+                    } else if (!errText.isEmpty()) {
+                        addMessage(new Message(false, "（识别模型没就绪：" + errText + "）",
+                                System.currentTimeMillis(), null), false);
+                    } else {
+                        addMessage(new Message(false, "（没听清，只听到声音的形状）",
+                                System.currentTimeMillis(), null), false);
+                    }
+                    // 声学观测/逐词标签是内部信息：只给模型，不进聊天记录
+                    sendInternal(internal);
                 });
             }).start();
             return;
@@ -264,8 +287,35 @@ public class MainActivity extends Activity {
                 System.currentTimeMillis(), null), false);
     }
 
-    /** 把「听到的形状」交给主意识：先过情绪模型（heard_voice 场景），再走回复。 */
-    private void sendObservation(String obs) {
+    /** 词列表拼成一句话（中文直接连写）。没有词返回 null。 */
+    private static String joinWords(List<VoskAsr.Word> words) {
+        if (words == null || words.isEmpty()) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (VoskAsr.Word w : words) {
+            sb.append(w.text);
+        }
+        String s = sb.toString().trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    /** 它自己说「算了」= 不出声。代码只认这个出口，不猜关键词。 */
+    private static boolean isSilentReply(String reply) {
+        if (reply == null || reply.trim().isEmpty()) {
+            return true;
+        }
+        return "算了".equals(reply.replaceAll("[。，！!？?、\\s\"'「」]", ""));
+    }
+
+    /**
+     * 把「内部观察」交给主意识：先过情绪模型（heard_voice 场景），再走回复。
+     * 内部观察（声学形状/逐词标签）本身不进聊天记录，只进模型。
+     */
+    private void sendInternal(String input) {
+        if (input == null || input.trim().isEmpty()) {
+            return;
+        }
         final PyObject eng = engine;
         if (eng == null) {
             addMessage(new Message(false, "（引擎还没就绪，等它加载完再听）",
@@ -276,7 +326,7 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 // 第 4 个参数：这一轮是「听到一段声音」，不是「读到一句话」
-                PyObject r = eng.callAttr("turn", obs, (Object) null, "听觉", "heard_voice");
+                PyObject r = eng.callAttr("turn", input, (Object) null, "听觉", "heard_voice");
                 String reply = r.callAttr("get", "reply").toString();
                 String err = r.callAttr("get", "error").toString();
                 String emo = r.callAttr("get", "emotions_text").toString();
@@ -287,6 +337,9 @@ public class MainActivity extends Activity {
                         addMessage(new Message(false, "（" + err + "）",
                                 System.currentTimeMillis(), null), false);
                         return;
+                    }
+                    if (isSilentReply(reply)) {
+                        return;   // 「算了」= 它选择不出声
                     }
                     String e = (emo == null || emo.equals("None") || emo.isEmpty())
                             ? null : emo;
@@ -1175,7 +1228,7 @@ public class MainActivity extends Activity {
                     }
                     String reply = r.callAttr("get", "reply").toString();
                     if (reply == null || reply.trim().isEmpty()
-                            || "None".equals(reply)) {
+                            || "None".equals(reply) || isSilentReply(reply)) {
                         continue;
                     }
                     final String text = reply;
