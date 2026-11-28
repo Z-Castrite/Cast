@@ -219,7 +219,10 @@ public class MainActivity extends Activity {
                 return;
             }
             String raw = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
-            JSONObject o = new JSONObject(raw);
+            if (raw.startsWith("\uFEFF")) {
+                raw = raw.substring(1);      // 带 BOM 的 config 会让 JSONObject 直接抛
+            }
+            JSONObject o = new JSONObject(raw.trim());
             JSONObject v = o.optJSONObject("voice");
             voiceEnabled = v != null && v.optBoolean("enabled", false);
         } catch (Throwable ignored) {

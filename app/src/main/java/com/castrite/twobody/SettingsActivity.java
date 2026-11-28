@@ -81,6 +81,12 @@ public class SettingsActivity extends Activity {
         }
         personaInput.setText(read(new File(dir, "persona.txt")));
 
+        // 开关即时生效：不用再点「保存」。回到主界面 onResume 会重读。
+        voiceSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            writeVoiceFlag(checked);
+            tip.setText(checked ? "语音朗读：已开（回主界面生效）" : "语音朗读：已关");
+        });
+
         Button save = findViewById(R.id.save);
         Button wipe = findViewById(R.id.wipe);
         save.setOnClickListener(v -> save());
@@ -122,6 +128,27 @@ public class SettingsActivity extends Activity {
             v.setPadding(0, top, 0, bottom);
             return insets;
         });
+    }
+
+    /** 语音开关即时落盘：所有智能体的 config 都写一遍，主界面 onResume 读它。 */
+    private void writeVoiceFlag(boolean on) {
+        for (Agent a : agentDb.all()) {
+            File f = new File(getFilesDir(), "agents/a" + a.id + "/config.json");
+            if (!f.exists()) {
+                continue;
+            }
+            try {
+                JSONObject o = new JSONObject(read(f));
+                JSONObject voice = o.optJSONObject("voice");
+                if (voice == null) {
+                    voice = new JSONObject();
+                    o.put("voice", voice);
+                }
+                voice.put("enabled", on);
+                write(f, o.toString(2));
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void save() {
@@ -199,7 +226,12 @@ public class SettingsActivity extends Activity {
             while ((n = in.read(buf)) > 0) {
                 out.write(buf, 0, n);
             }
-            return out.toString("UTF-8");
+            String s = out.toString("UTF-8");
+            // 有的 config.json 带 BOM，JSONObject 会直接抛异常 → 读出来的开关全是默认值。
+            if (s.startsWith("\uFEFF")) {
+                s = s.substring(1);
+            }
+            return s.trim();
         } catch (IOException e) {
             return "";
         }
