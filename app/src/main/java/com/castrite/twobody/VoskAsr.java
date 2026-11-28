@@ -8,6 +8,7 @@ import org.vosk.Model;
 import org.vosk.Recognizer;
 import org.vosk.android.StorageService;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -73,9 +74,9 @@ public class VoskAsr {
                             error = "";
                         }
                     },
-                    new StorageService.Callback<Exception>() {
+                    new StorageService.Callback<IOException>() {
                         @Override
-                        public void onComplete(Exception e) {
+                        public void onComplete(IOException e) {
                             error = String.valueOf(e == null ? "unknown" : e.getMessage());
                         }
                     });
