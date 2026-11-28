@@ -19,7 +19,7 @@ android {
         // 否则每次构建都是"新版本"，更新检查会天天喊"有新版"
         def buildNo = (System.getenv("BUILD_NUMBER") ?: "1").toInteger()
         versionCode buildNo
-        versionName "0.19"
+        versionName "0.20"
 
         // 只打 arm64：手机是 arm64-v8a，其它架构不要，省体积。
         ndk {
@@ -71,4 +71,6 @@ android {
 dependencies {
     // FileProvider：应用内更新下载完的 APK 要交给系统安装器
     implementation 'androidx.core:core:1.13.1'
+    // 离线 ASR：Vosk（模型在 CI 构建时下载到 assets/model-cn）
+    implementation 'com.alphacephei:vosk-android:0.3.47'
 }

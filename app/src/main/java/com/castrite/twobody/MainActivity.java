@@ -82,6 +82,8 @@ public class MainActivity extends Activity {
     private volatile CameraCapture camera;
     /** 耳朵：本地录音 + DSP 观测。 */
     private AudioCapture audio;
+    /** 离线 ASR：Vosk，给词级时间戳。 */
+    private VoskAsr asr;
     private boolean cameraResident = true;      // 设置：常驻 or 只看一眼
     private int cameraFacing = CameraCharacteristics.LENS_FACING_FRONT;
     private boolean cameraWasOn = false;        // 切后台前是否开着，回前台重开
@@ -157,6 +159,10 @@ public class MainActivity extends Activity {
         // 主动搭话：后台攒着的消息，拉出来显示
         startProactivePoller();
 
+        // 离线 ASR：异步解压模型（首次几十秒）。没就绪时录音只给声学摘要。
+        asr = new VoskAsr(this);
+        asr.init();
+
         // 冷启动就带着"重写日记"的请求（比如从日记页点按钮时 Main 已被回收）
         Intent start = getIntent();
         if (start != null && start.getBooleanExtra("rewrite_diary", false)) {
@@ -220,9 +226,31 @@ public class MainActivity extends Activity {
                         System.currentTimeMillis(), null), false);
                 return;
             }
-            // 观测卡不是「用户说的话」——它是我自己听到的内部信息，放左侧、不占用户气泡
-            addMessage(new Message(false, obs, System.currentTimeMillis(), null), false);
-            sendObservation(obs);
+            // 离线识别 + 逐词打声学标签：ASR 给词和起止时间，DSP 给每段声音的样子
+            new Thread(() -> {
+                List<VoskAsr.Word> words = null;
+                try {
+                    if (asr == null) {
+                        asr = new VoskAsr(MainActivity.this);
+                        asr.init();
+                    }
+                    if (asr.isReady()) {
+                        words = asr.recognize(audio.pcm());
+                    }
+                } catch (Throwable ignored) {
+                }
+                String perWord = (words == null || words.isEmpty())
+                        ? null : audio.describeWithWords(words);
+                final String labelled = (perWord != null && !perWord.isEmpty())
+                        ? perWord + "\n\n" + obs
+                        : obs;
+                ui.post(() -> {
+                    // 观测卡不是「用户说的话」——它是我自己听到的内部信息，放左侧、不占用户气泡
+                    addMessage(new Message(false, labelled,
+                            System.currentTimeMillis(), null), false);
+                    sendObservation(labelled);
+                });
+            }).start();
             return;
         }
         boolean ok = audio.start();

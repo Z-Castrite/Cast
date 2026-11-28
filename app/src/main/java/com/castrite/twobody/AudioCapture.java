@@ -8,6 +8,7 @@ import android.media.AudioRecord;
 import android.media.MediaRecorder;
 
 import java.io.ByteArrayOutputStream;
+import java.util.List;
 
 /**
  * 耳朵的第一层：自己录音 + 本地 DSP 观测。
@@ -40,6 +41,8 @@ public class AudioCapture {
     private AudioRecord rec;
     private Thread reader;
     private final ByteArrayOutputStream pcm = new ByteArrayOutputStream();
+    /** 最近一次录音的 PCM，给 ASR 词级时间戳对齐用。 */
+    private volatile short[] lastPcm;
 
     public AudioCapture(Context ctx) {
         this.ctx = ctx;
@@ -145,7 +148,111 @@ public class AudioCapture {
         for (int i = 0; i < data.length; i++) {
             data[i] = (short) ((bytes[2 * i] & 0xFF) | ((bytes[2 * i + 1] & 0xFF) << 8));
         }
+        lastPcm = data;
         return describe(data, data.length);
+    }
+
+    /** 最近一次录音的 PCM（16k 单声道）。 */
+    public short[] pcm() {
+        return lastPcm;
+    }
+
+    /**
+     * 按 ASR 的词级时间戳，给每个词打上"念它时的声音"标签。
+     *
+     * 这是「同一个字不同语气」的落点：文字来自 ASR，标签来自 DSP，
+     * 两边按时间戳对齐，一个字都不许错位。
+     *
+     * 输出示例：你[高·大] 今天[平·平] 又[高·大·停顿0.4s] 熬夜[低·小·拖长]
+     */
+    public String describeWithWords(List<VoskAsr.Word> words) {
+        short[] data = lastPcm;
+        if (data == null || data.length < FRAME || words == null || words.isEmpty()) {
+            return null;
+        }
+        int frames = data.length / FRAME;
+        double[] f0 = new double[frames];
+        double[] rms = new double[frames];
+        for (int i = 0; i < frames; i++) {
+            int off = i * FRAME;
+            double sum = 0;
+            for (int j = 0; j < FRAME; j++) {
+                double v = data[off + j] / 32768.0;
+                sum += v * v;
+            }
+            rms[i] = Math.sqrt(sum / FRAME);
+            f0[i] = rms[i] > VOICE_RMS ? estimateF0(data, off) : 0;
+        }
+        double medF0 = medianPositive(f0);
+        double medRms = medianPositive(rms);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("我听到的话（每个词后面括号里，是念它时声音的样子）：\n");
+        float prevEnd = 0;
+        for (VoskAsr.Word w : words) {
+            int i0 = Math.max(0, (int) Math.floor(w.start * 50));      // 20ms/帧 = 50 帧/秒
+            int i1 = Math.min(frames - 1, (int) Math.ceil(w.end * 50));
+            if (i1 < i0) {
+                i1 = i0;
+            }
+            double fSum = 0;
+            double rSum = 0;
+            int n = 0;
+            for (int i = i0; i <= i1 && i < frames; i++) {
+                if (f0[i] > 0) {
+                    fSum += f0[i];
+                }
+                rSum += rms[i];
+                n++;
+            }
+            double mf = n > 0 ? fSum / n : 0;
+            double mr = n > 0 ? rSum / n : 0;
+
+            String pitch = "无音高";
+            if (mf > 0 && medF0 > 0) {
+                double d = (mf - medF0) / medF0;
+                pitch = d > 0.10 ? "高" : (d < -0.10 ? "低" : "平");
+            }
+            String vol = "平";
+            if (medRms > 0) {
+                double d = (mr - medRms) / medRms;
+                vol = d > 0.15 ? "大" : (d < -0.15 ? "小" : "平");
+            }
+            StringBuilder extra = new StringBuilder();
+            if (w.end - w.start > 0.6) {
+                extra.append("·拖长");
+            }
+            if (w.start - prevEnd > 0.3) {
+                extra.append("·停顿").append(String.format("%.1f", w.start - prevEnd)).append("s");
+            }
+            prevEnd = w.end;
+
+            sb.append(w.text).append("[").append(pitch).append("·").append(vol)
+                    .append(extra).append("] ");
+        }
+        return sb.toString().trim();
+    }
+
+    /** 只取正数的中位数（音高/音量偶尔为 0，别把中位数带偏）。 */
+    private static double medianPositive(double[] arr) {
+        int n = 0;
+        for (double v : arr) {
+            if (v > 0) {
+                n++;
+            }
+        }
+        if (n == 0) {
+            return 0;
+        }
+        double[] tmp = new double[n];
+        int k = 0;
+        for (double v : arr) {
+            if (v > 0) {
+                tmp[k++] = v;
+            }
+        }
+        java.util.Arrays.sort(tmp);
+        return tmp[n / 2];
     }
 
     /** 把 PCM 变成一段描述。只描述形状，不下结论。 */
