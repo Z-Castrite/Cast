@@ -1101,7 +1101,13 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 常驻时让它隔一会儿自己看一眼：看见了就开口。90 秒一次，太频繁会烧 token。 */
+    /**
+     * 常驻时：每 5 秒问一次「画面变了没」，变了才让主意识看一眼、自己决定开不开口。
+     *
+     * 参照桌面版 D:\twobody 的 sensors.py + run.py：
+     *   感知常驻、理解按需——取帧便宜，变化检测便宜，视觉模型和主意识只在真变了才叫；
+     *   它不说就回「算了」，代码不替它判断（只看这个出口）。
+     */
     private void startWatching() {
         if (watchRunning) {
             return;
@@ -1110,12 +1116,20 @@ public class MainActivity extends Activity {
         watchThread = new Thread(() -> {
             while (watchRunning) {
                 try {
-                    Thread.sleep(90_000L);
+                    Thread.sleep(5_000L);
                 } catch (InterruptedException e) {
                     return;
                 }
                 if (!watchRunning) {
                     return;
+                }
+                CameraCapture cam = camera;
+                if (cam == null || !cam.isResident()) {
+                    continue;
+                }
+                // 便宜的那层：画面没变就不惊动模型（桌面版同样的省法）
+                if (!cam.consumeChanged()) {
+                    continue;
                 }
                 final PyObject eng = engine;
                 if (eng == null) {
@@ -1123,19 +1137,27 @@ public class MainActivity extends Activity {
                 }
                 try {
                     PyObject r = eng.callAttr("watch_once");
-                    String reply = r.callAttr("get", "reply").toString();
-                    String err = r.callAttr("get", "error").toString();
-                    boolean failed = err != null && !err.isEmpty() && !err.equals("None");
-                    if (!failed && reply != null && !reply.trim().isEmpty()) {
-                        final String text = reply;
-                        ui.post(() -> {
-                            addMessage(new Message(false, text,
-                                    System.currentTimeMillis(), null), true);
-                            if (voiceEnabled && ttsReady) {
-                                tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "speak");
-                            }
-                        });
+                    String silent = "False";
+                    try {
+                        silent = String.valueOf(r.callAttr("get", "silent"));
+                    } catch (Throwable ignored) {
                     }
+                    if ("True".equals(silent)) {
+                        continue;   // 它自己决定不出声
+                    }
+                    String reply = r.callAttr("get", "reply").toString();
+                    if (reply == null || reply.trim().isEmpty()
+                            || "None".equals(reply)) {
+                        continue;
+                    }
+                    final String text = reply;
+                    ui.post(() -> {
+                        addMessage(new Message(false, text,
+                                System.currentTimeMillis(), null), true);
+                        if (voiceEnabled && ttsReady) {
+                            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "speak");
+                        }
+                    });
                 } catch (Throwable ignored) {
                 }
             }

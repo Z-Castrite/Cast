@@ -33,6 +33,51 @@ from mind import Mind, split_blocks
 MAX_PENDING = 8
 
 
+# ---------------------------------------------------------------- 常驻看的闸门
+# 照抄桌面版 run.py / sensors.py 的三层闸门和"算了"出口。
+# 桌面版跑了很久才调出来这套，直接搬，别重新发明。
+
+def _too_similar(a, b, threshold=0.5):
+    """两段文字够不够像（字符集合 Jaccard）。一样的话不值得再说一遍。"""
+    if not a or not b:
+        return False
+    sa, sb = set(a), set(b)
+    if not sa or not sb:
+        return False
+    return len(sa & sb) / max(1, len(sa | sb)) > threshold
+
+
+def _is_silent(reply):
+    """只有它自己说「算了」才算不出声。判断权归模型，代码只认这个出口。
+
+    不用关键词猜：猜「画面」会误杀「画面里那盆花活了」这种真话。
+    """
+    return (reply or "").strip().strip("。，！!？? 、\"'「」") == "算了"
+
+
+def _seen_prompt(desc):
+    """看见之后，让它自己判断该不该开口。关键是给它「再看一眼」的权力。"""
+    return (
+        "我看见了：\n\n"
+        + (desc or "")[:500]
+        + "\n\n"
+        "我想想有没有特别想说的，没有就算了，我自己待着，不用出声。\n"
+        "画面灰了可能是网络问题，也不用说话。\n\n"
+        "**如果这张看得不够清楚、我还想知道某件事**"
+        "（他在做什么、桌上那个东西是什么、屏幕上是不是报错），"
+        "我可以自己调 look 问一句，专门看那一处。\n\n"
+        "**什么时候该说：**\n"
+        "  · 我想起他之前提过的事，眼前正好对得上\n"
+        "  · 时间不对劲（半夜还亮着屏、该睡没睡）\n\n"
+        "**什么时候不说：**\n"
+        "  · 他只是坐着没动\n"
+        "  · 画面跟刚才差不多\n"
+        "  · 画面是灰的\n\n"
+        "**不出声就只回两个字：算了。**\n"
+        "**别的任何话都会被当成人说话，直接发出去。**"
+    )
+
+
 class Engine:
     def __init__(self, base_dir):
         self.base_dir = base_dir
@@ -40,6 +85,10 @@ class Engine:
         self.store = None
         self.mind = None
         self.self_name = ""
+        # 常驻看的闸门状态（桌面版 run.py 那套：防话痨/防重复）
+        self._last_seen_desc = ""
+        self._said_recent = []
+        self._last_spoken_at = 0.0
         self.pool = None
         self._pending = 0
         self._started = False
@@ -260,19 +309,38 @@ class Engine:
             "error": "",
         }
 
-    def watch_once(self, question="我看到了什么？"):
-        """常驻时主动看一眼：看见什么 → 交给主意识说一句。
+    def watch_once(self, force=False):
+        """常驻时调用：画面变了才看，看完自己判断该不该开口。
 
-        这是「它一直在看，所以会自己开口」的入口。由 App 常驻时定时调用。
-        看一眼失败就沉默（不刷屏）。
+        三层闸门（桌面版 run.py handle_seen 同款）：
+          1. 画面描述和上次太像 → 不想
+          2. 刚说过话（<10 秒）→ 歇会
+          3. 这句话最近说过 → 不说
+        不出声的出口只有一个：它自己回「算了」。代码不替它判断。
         """
-        r = self.look(question)
+        now = time.time()
+        if not force and now - self._last_spoken_at < 10:
+            return {"reply": "", "silent": True}
+        r = self.look("我看到了什么？说具体的。")
         if r.get("error"):
-            return {"reply": "", "error": r["error"]}
+            return {"reply": "", "silent": True, "error": r["error"]}
         desc = (r.get("desc") or "").strip()
         if not desc:
-            return {"reply": "", "error": "看不到"}
-        return self.turn("（我刚看了一眼：" + desc + "）", None, "视觉")
+            return {"reply": "", "silent": True}
+        if _too_similar(desc, self._last_seen_desc):
+            return {"reply": "", "silent": True}
+        self._last_seen_desc = desc
+
+        res = self.turn(_seen_prompt(desc), None, "视觉")
+        reply = (res.get("reply") or "").strip()
+        if not reply or _is_silent(reply):
+            return {"reply": "", "silent": True}
+        for old in self._said_recent[-6:]:
+            if _too_similar(reply, old):
+                return {"reply": "", "silent": True}
+        self._said_recent.append(reply)
+        self._last_spoken_at = time.time()
+        return {"reply": reply, "silent": False}
 
     def switch_camera(self, facing="front"):
         """切换前/后摄像头。常驻时关掉重开一路（不在后台偷偷换）。"""

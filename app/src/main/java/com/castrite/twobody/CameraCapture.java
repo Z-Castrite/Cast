@@ -55,6 +55,8 @@ public class CameraCapture {
     private ImageReader jpegReader;
     private ImageReader previewReader;
     private volatile byte[] latestFrame;
+    private volatile boolean changed;
+    private byte[] prevDiffFrame;
     private volatile boolean resident;
     private Runnable frameTask;
 
@@ -97,6 +99,32 @@ public class CameraCapture {
 
     public byte[] latestFrame() {
         return latestFrame;
+    }
+
+    /** 画面变化过没有：取一次并清除。没变就别惊动模型（省 token 的根）。 */
+    public boolean consumeChanged() {
+        boolean c = changed;
+        changed = false;
+        return c;
+    }
+
+    /** 两张 JPEG 差得够不够多。抽样比字节，不解码——这层必须便宜。 */
+    private static boolean differs(byte[] a, byte[] b, double threshold) {
+        if (a == null || b == null) {
+            return true;
+        }
+        int n = Math.min(a.length, b.length);
+        if (n < 100) {
+            return true;
+        }
+        int step = Math.max(1, n / 3000);
+        long total = 0;
+        int cnt = 0;
+        for (int i = 0; i < n; i += step) {
+            total += Math.abs((a[i] & 0xFF) - (b[i] & 0xFF));
+            cnt++;
+        }
+        return (total / (double) Math.max(cnt, 1)) > threshold;
     }
 
     // ------------------------------------------------------------ 常驻
@@ -150,6 +178,13 @@ public class CameraCapture {
                     byte[] data = new byte[buf.remaining()];
                     buf.get(data);
                     if (data.length > 2048) {
+                        // 便宜的那层：和上一帧抽样比字节，变了才标记。
+                        // 照桌面版 sensors.py：不解码，只看抽样差分。
+                        byte[] prev = prevDiffFrame;
+                        if (prev == null || differs(prev, data, 14.0)) {
+                            changed = true;
+                        }
+                        prevDiffFrame = data;
                         latestFrame = data;
                     }
                 }
@@ -236,6 +271,8 @@ public class CameraCapture {
     /** 关掉常驻会话。可以随时调，没开也不会炸。 */
     public synchronized void close() {
         resident = false;
+        changed = false;
+        prevDiffFrame = null;
         if (handler != null && frameTask != null) {
             handler.removeCallbacks(frameTask);
         }
