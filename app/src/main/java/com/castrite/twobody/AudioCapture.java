@@ -55,6 +55,7 @@ public class AudioCapture {
     }
 
     private volatile boolean streaming;
+    private volatile int recordRate = SAMPLE_RATE;
     private UtteranceListener utteranceListener;
     private volatile BlockListener blockListener;
     private AudioRecord streamRec;
@@ -85,15 +86,18 @@ public class AudioCapture {
         if (!hasPermission()) {
             return false;
         }
-        int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+        // 手机麦克风多数原生 48k；直接要 16k 时系统可能给的是质量很差的重采样，
+        // Vosk 拿到就识别成一堆乱码。所以按 48k 录，自己降到 16k。
+        final int rate = pickRecordRate();
+        int minBuf = AudioRecord.getMinBufferSize(rate,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBuf <= 0) {
-            minBuf = SAMPLE_RATE;
+            minBuf = rate;
         }
         try {
-            rec = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
+            rec = new AudioRecord(MediaRecorder.AudioSource.MIC, rate,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                    Math.max(minBuf * 2, SAMPLE_RATE));
+                    Math.max(minBuf * 2, rate));
             if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
                 rec.release();
                 rec = null;
@@ -104,20 +108,17 @@ public class AudioCapture {
             rec.startRecording();
             final AudioRecord r = rec;
             reader = new Thread(() -> {
-                short[] buf = new short[1600];      // 100ms
-                long maxSamples = (long) SAMPLE_RATE * MAX_SECONDS;
+                short[] raw = new short[Math.max(1600, rate / 10)];   // 100ms
+                long maxSamples = (long) SAMPLE_RATE * MAX_SECONDS;  // 按 16k 计
                 long total = 0;
                 while (recording && total < maxSamples) {
-                    int n = r.read(buf, 0, buf.length);
+                    int n = r.read(raw, 0, raw.length);
                     if (n <= 0) {
                         break;
                     }
-                    for (int i = 0; i < n; i++) {
-                        int v = buf[i];
-                        pcm.write(v & 0xFF);          // 小端：低字节在前
-                        pcm.write((v >> 8) & 0xFF);
-                    }
-                    total += n;
+                    short[] block = toTargetRate(raw, n, rate);
+                    writeShorts(pcm, block, block.length);
+                    total += block.length;
                 }
                 recording = false;                    // 到 60 秒自动停
             }, "twobody-ear");
@@ -194,15 +195,16 @@ public class AudioCapture {
         if (recording || !hasPermission()) {
             return false;
         }
-        int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+        recordRate = pickRecordRate();
+        int minBuf = AudioRecord.getMinBufferSize(recordRate,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBuf <= 0) {
-            minBuf = SAMPLE_RATE;
+            minBuf = recordRate;
         }
         try {
-            streamRec = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
+            streamRec = new AudioRecord(MediaRecorder.AudioSource.MIC, recordRate,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                    Math.max(minBuf * 2, SAMPLE_RATE));
+                    Math.max(minBuf * 2, recordRate));
             if (streamRec.getState() != AudioRecord.STATE_INITIALIZED) {
                 streamRec.release();
                 streamRec = null;
@@ -250,7 +252,7 @@ public class AudioCapture {
     }
 
     private void streamLoop() {
-        short[] buf = new short[1600];                  // 100ms
+        short[] raw = new short[Math.max(1600, recordRate / 10)];   // 100ms @ 录音率
         ByteArrayOutputStream seg = new ByteArrayOutputStream();
         ByteArrayOutputStream pre = new ByteArrayOutputStream();
         int voicedBlocks = 0;
@@ -264,13 +266,15 @@ public class AudioCapture {
         while (streaming && r == streamRec) {
             int n;
             try {
-                n = r.read(buf, 0, buf.length);
+                n = r.read(raw, 0, raw.length);
             } catch (Exception e) {
                 break;
             }
             if (n <= 0) {
                 break;
             }
+            short[] buf = toTargetRate(raw, n, recordRate);   // 统一降到 16k
+            n = buf.length;
             double rms = 0;
             for (int i = 0; i < n; i++) {
                 double v = buf[i] / 32768.0;
@@ -341,6 +345,50 @@ public class AudioCapture {
             r.stop();
         } catch (Exception ignored) {
         }
+    }
+
+    /** 选一个手机真正支持的录音采样率：优先 48k（原生），不行退 16k。 */
+    private static int pickRecordRate() {
+        for (int rate : new int[]{48000, 44100, 16000}) {
+            int b = AudioRecord.getMinBufferSize(rate,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            if (b > 0) {
+                return rate;
+            }
+        }
+        return SAMPLE_RATE;
+    }
+
+    /** 把录音率降到 16k（Vosk / DSP 都按 16k 算）。只做整数倍抽取，简单可靠。 */
+    private static short[] toTargetRate(short[] in, int n, int rate) {
+        if (rate == SAMPLE_RATE) {
+            short[] out = new short[n];
+            System.arraycopy(in, 0, out, 0, n);
+            return out;
+        }
+        if (rate == 48000) {
+            int m = n / 3;
+            short[] out = new short[m];
+            for (int i = 0; i < m; i++) {
+                int a = in[3 * i];
+                int b = in[3 * i + 1];
+                int c = in[3 * i + 2];
+                out[i] = (short) ((a + b + c) / 3);
+            }
+            return out;
+        }
+        // 44100 不是整数倍：线性插值到 16k
+        double step = rate / (double) SAMPLE_RATE;
+        int m = (int) (n / step);
+        short[] out = new short[m];
+        for (int i = 0; i < m; i++) {
+            double pos = i * step;
+            int i0 = (int) pos;
+            int i1 = Math.min(i0 + 1, n - 1);
+            double f = pos - i0;
+            out[i] = (short) ((in[i0] * (1 - f)) + (in[i1] * f));
+        }
+        return out;
     }
 
     private static void writeShorts(ByteArrayOutputStream out, short[] data, int n) {
