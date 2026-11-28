@@ -52,17 +52,41 @@ class Engine:
     def start(self):
         self.cfg = cfgmod.load_config(os.path.join(self.base_dir, "config.json"))
         persona = cfgmod.load_persona(os.path.join(self.base_dir, "persona.txt"))
+        user_name = self._read_user_name()
         self.store = memory.MemoryStore(
             os.path.join(self.base_dir, "memory_store"),
             self.cfg["embedding"],
             rerankmod.make_reranker(self.cfg),
         )
-        self.mind = Mind(self.cfg["api"], self.cfg, self.cfg, self.store, persona)
+        self.mind = Mind(self.cfg["api"], self.cfg, self.cfg, self.store, persona,
+                         user_name=user_name)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self._started = True
         self._last_interaction = time.time()
         self._start_proactive()
         return self.store.stats()
+
+    def _read_user_name(self):
+        """手机设置页里填的名字（user_name.txt 在 files/ 下，不在 agent 目录里）。
+
+        主意识必须知道"我在跟谁说话"——不然提示词里满篇的「他」，它只能反问"他是谁"。
+        找不到就当没填，交给 mind 决定要不要写身份块。
+        """
+        candidates = [
+            os.path.join(self.base_dir, "user_name.txt"),
+            os.path.join(self.base_dir, "..", "user_name.txt"),
+            os.path.join(self.base_dir, "..", "..", "user_name.txt"),
+        ]
+        for p in candidates:
+            try:
+                if os.path.exists(p):
+                    with open(p, encoding="utf-8") as f:
+                        name = f.read().strip()
+                    if name:
+                        return name
+            except Exception:
+                pass
+        return ""
 
     # ---------------------------------------------------------------- 记忆检索
 

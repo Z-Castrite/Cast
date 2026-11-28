@@ -118,6 +118,24 @@ _TOOL_RULES = """## 我的记忆
 他关掉之后，我就只能靠 look / listen 现取了。"""
 
 
+def _who_block(user_name):
+    """把「他」钉死成具体的人。
+
+    以前没有这一段：提示词里满篇「他」，而 persona 在手机上又是留空的——
+    主意识只能反问「你说的他是谁」。对模型来说那不是代词，是悬空变量。
+    """
+    name = (user_name or "").strip()
+    if not name:
+        return ""
+    return (
+        "## 我面对的人\n\n"
+        "我面对的人叫「" + name + "」。"
+        "下面这些规则里出现的「他」，指的一直是这个人——"
+        "不是第三方，也不是我需要去猜的谁。"
+        "我不需要问「他是谁」，这件事是已知的。"
+    )
+
+
 MEMORY_TOOL = {
     "type": "function",
     "function": {
@@ -237,12 +255,13 @@ def split_blocks(text, max_chars=500):
 
 
 class Mind:
-    def __init__(self, api, api_cfg, cfg, memory, persona, history_limit=10):
+    def __init__(self, api, api_cfg, cfg, memory, persona, user_name="", history_limit=10):
         self.api = api
         self.api_cfg = api_cfg
         self.cfg = cfg
         self.memory = memory
         self.persona = persona
+        self.user_name = user_name
         self.history = []
         # 上下文只负责"最近几轮的衔接"，不负责装记忆。
         # 记忆没有断层（raw 全存、索引可查、带时间戳），
@@ -259,14 +278,14 @@ class Mind:
     def _system_prompt(self, user_input):
         """被动注入模式：把检索到的记忆拼进来。"""
         mem_block = self.memory.render_context(user_input, self.cfg["memory"])
-        parts = [self.persona.strip(), _OUTPUT_RULES]
+        parts = [self.persona.strip(), _who_block(self.user_name), _OUTPUT_RULES]
         if mem_block:
             parts.append(
                 "## 我的记忆\n\n" + mem_block +
                 "\n\n（记忆只是参考，不是我偷懒的借口。有冲突时以我当下的判断为准，"
                 "并考虑是否需要推翻旧的那一条。）"
             )
-        return "\n\n".join(parts)
+        return "\n\n".join(p for p in parts if p)
 
     def _tool_system_prompt(self, extra="", affect=""):
         """主动检索模式：不注入记忆，告诉它有工具可以查。
@@ -275,7 +294,7 @@ class Mind:
         affect 是情感模型判出来的切分式情绪分布——**它自己的**情绪，不是用户的。
         放进系统提示，它才会带着这个心情说话；不放进，判了也白判。
         """
-        parts = [self.persona.strip(), _TOOL_RULES]
+        parts = [self.persona.strip(), _who_block(self.user_name), _TOOL_RULES]
         if affect:
             parts.append(
                 "## 我此刻的心情\n\n" + affect +
