@@ -62,14 +62,22 @@ public class VoskAsr {
             return;
         }
         try {
+            // 用匿名类而不是 lambda：StorageService.Callback 是嵌套泛型接口，
+            // javac 对双 lambda 的类型推断会犯迷糊（CI 里报过 incompatible parameter types）。
             StorageService.unpack(ctx, "model-cn", "model-cn",
-                    (Model m) -> {
-                        model = m;
-                        ready = true;
-                        error = "";
+                    new StorageService.Callback<Model>() {
+                        @Override
+                        public void onComplete(Model m) {
+                            model = m;
+                            ready = true;
+                            error = "";
+                        }
                     },
-                    (Exception e) -> {
-                        error = String.valueOf(e.getMessage());
+                    new StorageService.Callback<Exception>() {
+                        @Override
+                        public void onComplete(Exception e) {
+                            error = String.valueOf(e == null ? "unknown" : e.getMessage());
+                        }
                     });
         } catch (Throwable e) {
             error = String.valueOf(e.getMessage());
