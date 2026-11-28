@@ -652,9 +652,21 @@ public class MainActivity extends Activity {
         tts = new TextToSpeech(this, status -> {
             ttsReady = status == TextToSpeech.SUCCESS;
             if (!ttsReady) {
+                // 以前这里是静默 return，结果"没声音"查都查不到。
+                // 失败原因大概率是：Android 11+ 包可见性把引擎藏了（见 manifest 的 <queries>），
+                // 或者系统里真的一个引擎都没有。
+                ui.post(() -> addMessage(new Message(false,
+                        "（TTS 初始化失败，系统可枚举的引擎：" + ttsEngineList() + "）",
+                        System.currentTimeMillis(), null), false));
                 return;
             }
-            tts.setLanguage(Locale.CHINA);
+            int lang = tts.setLanguage(Locale.CHINA);
+            if (lang == TextToSpeech.LANG_MISSING_DATA
+                    || lang == TextToSpeech.LANG_NOT_SUPPORTED) {
+                ui.post(() -> addMessage(new Message(false,
+                        "（TTS 引擎不支持中文，或缺中文语音数据）",
+                        System.currentTimeMillis(), null), false));
+            }
             tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                 @Override
                 public void onStart(String utteranceId) {
@@ -680,6 +692,28 @@ public class MainActivity extends Activity {
                 }
             });
         });
+    }
+
+    /** 系统里能枚举到的 TTS 引擎。诊断用：Android 11+ 没 <queries> 时这里会是 0 个。 */
+    private String ttsEngineList() {
+        try {
+            java.util.List<android.content.pm.ResolveInfo> list =
+                    getPackageManager().queryIntentServices(
+                            new Intent("android.intent.action.TTS_SERVICE"), 0);
+            if (list == null || list.isEmpty()) {
+                return "0 个";
+            }
+            StringBuilder sb = new StringBuilder();
+            for (android.content.pm.ResolveInfo ri : list) {
+                if (sb.length() > 0) {
+                    sb.append("、");
+                }
+                sb.append(ri.serviceInfo.packageName);
+            }
+            return list.size() + " 个（" + sb + "）";
+        } catch (Throwable e) {
+            return "查不了";
+        }
     }
 
     private void toggleCall() {
