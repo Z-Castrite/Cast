@@ -303,7 +303,7 @@ class Engine:
         except Exception:
             pass
 
-        return {"ok": True, "path": path, "text": text, "day": today}
+        return {"ok": True, "path": path, "text": text, "day": today_file}
 
     def diaries(self):
         """所有写过的日记日期，新的在前。"""

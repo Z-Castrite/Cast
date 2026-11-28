@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
     private long currentAgentId = 1;
     private final Map<Long, PyObject> engines = new HashMap<>();
 
-    private PyObject engine;
+    private volatile PyObject engine;
     private ChatDb db;
     private MessageAdapter adapter;
     private ListView list;
@@ -189,36 +189,78 @@ public class MainActivity extends Activity {
         return "铸豊";
     }
 
-    /** 21 点后检查一次：今天没写就让它写。每 5 分钟看一眼，写完就跳过。 */
+    /**
+     * 21 点后：今天没写，就让它写。
+     * 每 60 秒问一次，而不是 5 分钟——引擎是异步加载的，打开 App 那一下 engine 往往还是 null，
+     * 以前第一轮跳过、要等 5 分钟，中间把 App 划掉就永远不写了。
+     */
     private void startDiaryScheduler() {
         new Thread(() -> {
             while (true) {
                 try {
-                    java.util.Calendar c = java.util.Calendar.getInstance();
-                    if (c.get(java.util.Calendar.HOUR_OF_DAY) >= 21) {
-                        String today = new java.text.SimpleDateFormat(
-                                "yyyy-MM-dd", java.util.Locale.US).format(new java.util.Date());
-                        File f = new File(getFilesDir(),
-                                "agents/a" + currentAgentId + "/diary/" + today + ".md");
-                        if (!f.exists() && engine != null) {
-                            PyObject r = engine.callAttr("write_diary", readUserName());
-                            String ok = r.callAttr("get", "ok").toString();
-                            if ("True".equals(ok)) {
-                                ui.post(() -> addMessage(new Message(false,
-                                        "（今晚的日记写好了）",
-                                        System.currentTimeMillis(), null), false));
-                            }
-                        }
-                    }
-                    Thread.sleep(5 * 60 * 1000L);
-                } catch (Throwable e) {
-                    try {
-                        Thread.sleep(60 * 1000L);
-                    } catch (InterruptedException ignored) {
-                    }
+                    maybeWriteDiary();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    Thread.sleep(60 * 1000L);
+                } catch (InterruptedException e) {
+                    return;
                 }
             }
         }).start();
+    }
+
+    private final Object diaryLock = new Object();
+    private String diaryNoticeDay = "";
+
+    /** 写今天的日记；不满足条件就什么都不做。线程安全，可以被多处调用。 */
+    private void maybeWriteDiary() {
+        synchronized (diaryLock) {
+            java.util.Calendar c = java.util.Calendar.getInstance();
+            if (c.get(java.util.Calendar.HOUR_OF_DAY) < 21) {
+                return;
+            }
+            final PyObject eng = engine;
+            if (eng == null) {
+                return;
+            }
+            final String today = new java.text.SimpleDateFormat(
+                    "yyyy-MM-dd", java.util.Locale.US).format(new java.util.Date());
+            File f = new File(getFilesDir(),
+                    "agents/a" + currentAgentId + "/diary/" + today + ".md");
+            if (f.exists()) {
+                return;
+            }
+            try {
+                PyObject r = eng.callAttr("write_diary", readUserName());
+                if ("True".equals(String.valueOf(r.callAttr("get", "ok")))) {
+                    diaryNoticeDay = today;
+                    ui.post(() -> addMessage(new Message(false,
+                            "（今晚的日记写好了）",
+                            System.currentTimeMillis(), null), false));
+                    return;
+                }
+                String why;
+                try {
+                    why = String.valueOf(r.callAttr("get", "reason"));
+                } catch (Throwable ignored) {
+                    why = "未知原因";
+                }
+                diaryNotice(today, "（今晚的日记没写成：" + why + "）");
+            } catch (Throwable e) {
+                diaryNotice(today, "（今晚的日记没写成：" + describe(e) + "）");
+            }
+        }
+    }
+
+    /** 同一天只提示一次，免得每分钟刷屏；也让人知道到底为什么没写。 */
+    private void diaryNotice(final String day, final String text) {
+        if (day.equals(diaryNoticeDay)) {
+            return;
+        }
+        diaryNoticeDay = day;
+        ui.post(() -> addMessage(new Message(false, text,
+                System.currentTimeMillis(), null), false));
     }
 
     @Override
@@ -325,6 +367,8 @@ public class MainActivity extends Activity {
                         addMessage(new Message(false,
                                 "引擎就绪，记忆 " + total + " 条。",
                                 System.currentTimeMillis(), null), false);
+                        // 引擎刚就绪，如果已经过了 21 点、今天还没写，马上补——别等下一次轮询
+                        new Thread(this::maybeWriteDiary).start();
                     }
                 });
             } catch (Throwable e) {
